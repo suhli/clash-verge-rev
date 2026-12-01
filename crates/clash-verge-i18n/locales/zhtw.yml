@@ -72,6 +72,7 @@ tray:
   proxies: 代理
   systemProxy: 系統代理
   tunMode: 虛擬網路介面卡模式
+  applicationProxy: 應用程式代理
   closeAllConnections: 關閉所有連線
   lightweightMode: 輕量模式
   copyEnv: 複製環境變數

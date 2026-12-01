@@ -194,6 +194,99 @@ export interface TranslationResources {
       }
     }
     layout: {
+      applicationProxy: {
+        actions: {
+          block: string
+          direct: string
+          proxy: string
+        }
+        control: {
+          enableDescription: string
+          enableTitle: string
+          sendDomainDescription: string
+          sendDomainTitle: string
+        }
+        dialog: {
+          cancel: string
+          save: string
+        }
+        fields: {
+          action: string
+          name: string
+          pattern: string
+          patternHint: string
+          protocol: string
+          proxyTarget: string
+          proxyTargetHint: string
+          routeMode: string
+          ruleSetTarget: string
+          targetHosts: string
+          targetHostsHint: string
+          targetPorts: string
+          targetPortsHint: string
+        }
+        install: {
+          copiedBrew: string
+          copyBrew: string
+          downloadButton: string
+          githubButton: string
+          guiRunningDescription: string
+          guiRunningTitle: string
+          missingDescription: string
+          missingTitle: string
+          recheck: string
+        }
+        logs: {
+          empty: string
+          title: string
+        }
+        refresh: string
+        routeModes: {
+          default: string
+          defaultDesc: string
+          globalNode: string
+          globalNodeDesc: string
+          rule: string
+          ruleDesc: string
+          ruleSet: string
+          ruleSetDesc: string
+        }
+        rules: {
+          addRule: string
+          editRule: string
+          empty: string
+          loadingApps: string
+          noAppsFound: string
+          pickInstalled: string
+          searchApps: string
+          subtitle: string
+          title: string
+        }
+        ruleSets: {
+          add: string
+          count: string
+          edit: string
+          empty: string
+          inUseError: string
+          nameLabel: string
+          nameRequired: string
+          rulesHint: string
+          rulesLabel: string
+          subtitle: string
+          title: string
+        }
+        status: {
+          running: string
+          secondaryCore: string
+          stopped: string
+        }
+        title: string
+        unavailable: string
+        warnings: {
+          systemProxyActive: string
+          tunConflict: string
+        }
+      }
       components: {
         navigation: {
           menu: {
@@ -1589,6 +1682,7 @@ export interface TranslationResources {
           noDisney: string
           originalsOnly: string
           pending: string
+          risky: string
           unsupportedRegion: string
           yes: string
         }

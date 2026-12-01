@@ -72,6 +72,7 @@ tray:
   proxies: Vekil'ler
   systemProxy: Sistem Vekil'i
   tunMode: TUN Modu
+  applicationProxy: Uygulama Proxy
   closeAllConnections: Tüm Bağlantıları Kapat
   lightweightMode: Hafif Mod
   copyEnv: Ortam Değişkenlerini Kopyala

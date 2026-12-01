@@ -72,6 +72,7 @@ tray:
   proxies: پروکسی‌ها
   systemProxy: پروکسی سیستم
   tunMode: حالت TUN
+  applicationProxy: پروکسی برنامه‌ها
   closeAllConnections: بستن همه اتصال‌ها
   lightweightMode: حالت سبک
   copyEnv: کپی متغیرهای محیطی

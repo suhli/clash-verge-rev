@@ -72,6 +72,7 @@ tray:
   proxies: Proxy
   systemProxy: Systemproxy
   tunMode: TUN-Modus
+  applicationProxy: Anwendungs-Proxy
   closeAllConnections: Alle Verbindungen schließen
   lightweightMode: Leichtmodus
   copyEnv: Umgebungsvariablen kopieren

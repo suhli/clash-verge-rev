@@ -1,0 +1,94 @@
+name: macOS ProxyBridge Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: 'macOS architecture to build'
+        required: false
+        type: choice
+        default: 'arm64'
+        options:
+          - 'arm64'
+          - 'x64'
+          - 'both'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: short
+  HUSKY: 0
+
+concurrency:
+  group: '${{ github.workflow }} - ${{ github.head_ref || github.ref }}'
+  cancel-in-progress: true
+
+jobs:
+  macos-proxybridge:
+    name: Build macOS (${{ matrix.arch }}) with ProxyBridge
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: x64
+            target: x86_64-apple-darwin
+    if: ${{ inputs.arch == 'both' || inputs.arch == matrix.arch }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          submodules: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.99.1'
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: 'v1-rust-macos-proxybridge'
+          key: 'rust-macos-${{ matrix.arch }}-proxybridge'
+          workspaces: |
+            . -> target
+          cache-all-crates: true
+          cache-workspace-crates: true
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          run_install: false
+
+      - name: Install Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '26.13.0'
+          cache: 'pnpm'
+
+      - name: Install dependencies and run prebuild
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run prebuild ${{ matrix.target }}
+
+      - name: Build macOS DMG with ProxyBridge support
+        env:
+          NODE_OPTIONS: '--max_old_space_size=4096'
+          VITE_MACOS_PROXYBRIDGE: '1'
+        run: |
+          mkdir -p target
+          printf '%s\n' '{"bundle":{"createUpdaterArtifacts":false}}' > target/tauri-macos-proxybridge.json
+          pnpm tauri build --target ${{ matrix.target }} -b dmg --features proxybridge-macos --config target/tauri-macos-proxybridge.json -- --locked
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: clash-verge-macos-${{ matrix.arch }}-proxybridge
+          archive: false
+          path: target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+          if-no-files-found: error

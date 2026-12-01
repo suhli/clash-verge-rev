@@ -34,6 +34,10 @@ export async function copyClashEnv() {
   return commands.copyClashEnv()
 }
 
+export const getApplicationProxy = commands.getApplicationProxy
+export const setApplicationProxy = commands.saveApplicationProxy
+export const listApplicationProxyApps = commands.listApplicationProxyApps
+
 export async function getProfiles(): Promise<IProfilesConfig> {
   return commands.getProfiles()
 }

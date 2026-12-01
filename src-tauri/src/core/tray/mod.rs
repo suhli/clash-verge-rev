@@ -648,6 +648,9 @@ async fn create_tray_menu(
 
     let profile_menu_items: Vec<CheckMenuItem<Wry>> = create_profile_menu_item(app_handle, profiles_preview)?;
 
+    #[cfg(all(target_os = "macos", feature = "proxybridge-macos"))]
+    let application_proxy_enabled = crate::application_proxy::tray_enabled().await;
+
     let texts = MenuTexts::new();
     let profile_menu_items_refs: Vec<&dyn IsMenuItem<Wry>> = profile_menu_items
         .iter()
@@ -856,6 +859,21 @@ async fn create_tray_menu(
         separator,
         system_proxy as &dyn IsMenuItem<Wry>,
         tun_mode as &dyn IsMenuItem<Wry>,
+    ]);
+
+    #[cfg(all(target_os = "macos", feature = "proxybridge-macos"))]
+    let application_proxy_item = CheckMenuItem::with_id(
+        app_handle,
+        "tray_application_proxy",
+        clash_verge_i18n::t!("tray.applicationProxy"),
+        !tun_mode_enabled || application_proxy_enabled,
+        application_proxy_enabled,
+        None::<&str>,
+    )?;
+    #[cfg(all(target_os = "macos", feature = "proxybridge-macos"))]
+    menu_items.push(&application_proxy_item as &dyn IsMenuItem<Wry>);
+
+    menu_items.extend_from_slice(&[
         separator,
         lightweight_mode as &dyn IsMenuItem<Wry>,
         open_dir as &dyn IsMenuItem<Wry>,
@@ -941,6 +959,13 @@ fn on_menu_event(_: &AppHandle, event: MenuEvent) {
             }
             MenuIds::TUN_MODE => {
                 feat::toggle_tun_mode(None).await;
+            }
+            #[cfg(all(target_os = "macos", feature = "proxybridge-macos"))]
+            "tray_application_proxy" => {
+                if let Err(error) = crate::application_proxy::toggle_tray().await {
+                    logging!(error, Type::Tray, "Application proxy tray action failed: {error:#}");
+                }
+                let _ = Tray::global().update_menu().await;
             }
             MenuIds::CLOSE_ALL_CONNECTIONS => {
                 if let Err(err) = handle::Handle::mihomo().close_all_connections().await {

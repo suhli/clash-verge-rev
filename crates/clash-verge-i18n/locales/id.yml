@@ -72,6 +72,7 @@ tray:
   proxies: Proksi
   systemProxy: Proksi Sistem
   tunMode: Mode TUN
+  applicationProxy: Proxy Aplikasi
   closeAllConnections: Tutup Semua Koneksi
   lightweightMode: Mode Ringan
   copyEnv: Salin Variabel Lingkungan

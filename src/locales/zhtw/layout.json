@@ -57,5 +57,98 @@
       "restartCoreStopFailed": "無法安全停止內核，已取消重啟",
       "quitCoreStopFailed": "無法安全停止內核，已取消結束"
     }
+  },
+  "applicationProxy": {
+    "title": "應用程式代理",
+    "refresh": "重新整理狀態",
+    "unavailable": "應用程式代理僅在 macOS ProxyBridge 建置版本中可用。",
+    "install": {
+      "missingTitle": "請先安裝 macOS 版 ProxyBridge",
+      "missingDescription": "Clash Verge 透過呼叫 /Applications 下官方已簽署的 ProxyBridge.app 實現免簽署的分應用透明代理。請先前往 GitHub 下載 macOS .pkg 安裝套件（或使用 Homebrew 安裝），首次使用時依提示在「系統設定 → 隱私權與安全性」中允許系統延伸功能，並結束 ProxyBridge 圖形介面後再啟用。",
+      "downloadButton": "前往 GitHub 下載",
+      "githubButton": "ProxyBridge GitHub",
+      "recheck": "重新偵測",
+      "copyBrew": "複製 Homebrew 指令",
+      "copiedBrew": "已複製 Homebrew 安裝指令",
+      "guiRunningTitle": "偵測到 ProxyBridge 圖形介面正在執行",
+      "guiRunningDescription": "請先從選單列結束 ProxyBridge.app，以便 Clash Verge 透過 CLI 接管系統延伸功能。"
+    },
+    "warnings": {
+      "tunConflict": "啟用應用程式代理前請先關閉 TUN 模式。",
+      "systemProxyActive": "目前已開啟系統代理。跟隨系統代理的應用程式可能會直接連線主代理連接埠，從而繞過此處的分應用路由策略。"
+    },
+    "control": {
+      "enableTitle": "啟用應用程式代理",
+      "enableDescription": "依應用程式分別指定路由策略：跟隨預設代理、獨立規則模式、全域指定節點/策略群組或使用另一套自訂規則集。",
+      "sendDomainTitle": "向代理傳送網域名稱（遠端 DNS）",
+      "sendDomainDescription": "ProxyBridge 擷取到網域名稱時直接傳送給 Mihomo 解析，網域分流規則依賴此項。"
+    },
+    "status": {
+      "running": "執行中",
+      "stopped": "已停止",
+      "secondaryCore": "副核心執行中（{{count}} 個入口）"
+    },
+    "actions": {
+      "proxy": "代理",
+      "direct": "直連",
+      "block": "封鎖"
+    },
+    "routeModes": {
+      "default": "跟隨預設代理",
+      "defaultDesc": "跟隨預設代理 — 走主實例常規代理設定與模式",
+      "rule": "獨立規則模式",
+      "ruleDesc": "獨立規則模式 — 走副實例規則分流（不受主介面全域/直連切換影響）",
+      "globalNode": "全域指定節點",
+      "globalNodeDesc": "全域指定節點/策略群組 — 該應用程式強制走選定節點或策略群組",
+      "ruleSet": "自訂規則集",
+      "ruleSetDesc": "自訂規則集 — 該應用程式使用另一套獨立規則分流"
+    },
+    "rules": {
+      "title": "應用程式分流規則",
+      "subtitle": "依由上到下順序比對。macOS 下 UDP 規則僅支援依 Bundle ID 比對。",
+      "pickInstalled": "從已安裝應用程式選擇",
+      "addRule": "新增規則",
+      "editRule": "編輯規則",
+      "empty": "尚無應用程式規則，請從已安裝應用程式選擇或手動新增。",
+      "searchApps": "依應用程式名稱或 Bundle ID 搜尋…",
+      "loadingApps": "正在掃描已安裝應用程式…",
+      "noAppsFound": "找不到符合的應用程式。"
+    },
+    "fields": {
+      "name": "顯示名稱",
+      "pattern": "Bundle ID / 程序比對",
+      "patternHint": "例如 com.google.Chrome、curl 或 *slack*（多個以 ; 分隔）",
+      "action": "動作",
+      "protocol": "通訊協定",
+      "routeMode": "代理路由模式",
+      "proxyTarget": "目標節點或策略群組",
+      "proxyTargetHint": "從目前設定中選擇，或手動輸入訂閱中的節點名稱",
+      "ruleSetTarget": "選擇自訂規則集",
+      "targetHosts": "目標主機 / 網域（TCP）",
+      "targetHostsHint": "* 表示全部，多個 IP/網域以 ; 分隔",
+      "targetPorts": "目標連接埠（TCP）",
+      "targetPortsHint": "* 表示全部，多個連接埠或範圍以逗號分隔（如 80,443）"
+    },
+    "ruleSets": {
+      "title": "自訂規則集",
+      "subtitle": "為不同應用程式設定獨立的 Mihomo 規則清單（透過副核心 sub-rules 執行）。",
+      "add": "新增規則集",
+      "edit": "編輯規則集",
+      "count": "{{count}} 條規則",
+      "empty": "尚無自訂規則集，新增後即可在應用程式規則中選用。",
+      "nameLabel": "規則集名稱",
+      "nameRequired": "請輸入規則集名稱。",
+      "rulesLabel": "Mihomo 規則（每行一條）",
+      "rulesHint": "標準 Mihomo 規則語法，例如 DOMAIN-SUFFIX,openai.com,Proxy",
+      "inUseError": "此規則集仍被應用程式規則引用，請先修改或移除相關引用。"
+    },
+    "logs": {
+      "title": "ProxyBridge CLI 日誌",
+      "empty": "尚無日誌。"
+    },
+    "dialog": {
+      "cancel": "取消",
+      "save": "儲存"
+    }
   }
 }

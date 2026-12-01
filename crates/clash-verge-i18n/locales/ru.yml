@@ -72,6 +72,7 @@ tray:
   proxies: Прокси
   systemProxy: Системный прокси
   tunMode: Режим TUN
+  applicationProxy: Прокси приложений
   closeAllConnections: Закрыть все соединения
   lightweightMode: Легкий режим
   copyEnv: Копировать переменные среды

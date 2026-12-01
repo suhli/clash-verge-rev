@@ -72,6 +72,7 @@ tray:
   proxies: プロキシ
   systemProxy: システムプロキシ
   tunMode: TUN モード
+  applicationProxy: アプリプロキシ
   closeAllConnections: すべての接続を閉じる
   lightweightMode: 軽量モード
   copyEnv: 環境変数をコピー

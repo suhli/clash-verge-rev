@@ -57,5 +57,98 @@
       "restartCoreStopFailed": "Der Kern konnte nicht sicher gestoppt werden, daher wurde der Neustart abgebrochen",
       "quitCoreStopFailed": "Der Kern konnte nicht sicher gestoppt werden, daher wurde das Beenden abgebrochen"
     }
+  },
+  "applicationProxy": {
+    "title": "Application Proxy",
+    "refresh": "Refresh status",
+    "unavailable": "Application Proxy is only available in macOS ProxyBridge builds.",
+    "install": {
+      "missingTitle": "Install ProxyBridge for macOS first",
+      "missingDescription": "Clash Verge uses the official signed ProxyBridge.app in /Applications to route traffic per application without requiring Apple developer signing. Download the macOS .pkg installer from GitHub (or install via Homebrew), open ProxyBridge once if needed to approve its System Extension in System Settings -> Privacy & Security, and quit the ProxyBridge GUI before enabling.",
+      "downloadButton": "Download on GitHub",
+      "githubButton": "ProxyBridge GitHub",
+      "recheck": "Re-check",
+      "copyBrew": "Copy Homebrew command",
+      "copiedBrew": "Copied Homebrew command to clipboard",
+      "guiRunningTitle": "ProxyBridge GUI is currently running",
+      "guiRunningDescription": "Quit ProxyBridge.app from the menu bar so Clash Verge can control the system extension via CLI."
+    },
+    "warnings": {
+      "tunConflict": "Turn off TUN mode before enabling Application Proxy.",
+      "systemProxyActive": "System Proxy is enabled. Applications that follow System Proxy may connect directly to the main proxy port instead of their per-application route."
+    },
+    "control": {
+      "enableTitle": "Enable Application Proxy",
+      "enableDescription": "Route specific macOS applications to the default proxy, an isolated Rule mode, a pinned global node/group, or a custom rule set.",
+      "sendDomainTitle": "Send domain names to proxy (Remote DNS)",
+      "sendDomainDescription": "Let Mihomo resolve domains when ProxyBridge captures domain names, required for domain-based rules."
+    },
+    "status": {
+      "running": "Running",
+      "stopped": "Stopped",
+      "secondaryCore": "Secondary Core ({{count}} listeners)"
+    },
+    "actions": {
+      "proxy": "Proxy",
+      "direct": "Direct",
+      "block": "Block"
+    },
+    "routeModes": {
+      "default": "Default Proxy",
+      "defaultDesc": "Default Proxy — Follow main proxy settings & mode",
+      "rule": "Rule Mode",
+      "ruleDesc": "Rule Mode — Isolated rule routing (unaffected by main mode)",
+      "globalNode": "Global Node",
+      "globalNodeDesc": "Global Node / Group — Pin app to a specific node or group",
+      "ruleSet": "Rule Set",
+      "ruleSetDesc": "Custom Rule Set — Route app with a separate set of rules"
+    },
+    "rules": {
+      "title": "Application Rules",
+      "subtitle": "Evaluated top to bottom. UDP rules on macOS match by Bundle ID only.",
+      "pickInstalled": "Pick Installed App",
+      "addRule": "Add Rule",
+      "editRule": "Edit Rule",
+      "empty": "No application rules yet. Pick an installed app or add a rule.",
+      "searchApps": "Search apps by name or Bundle ID…",
+      "loadingApps": "Scanning installed applications…",
+      "noAppsFound": "No matching applications found."
+    },
+    "fields": {
+      "name": "Display Name",
+      "pattern": "Bundle ID / Process Pattern",
+      "patternHint": "e.g. com.google.Chrome, curl, or *slack* (separate with ;)",
+      "action": "Action",
+      "protocol": "Protocol",
+      "routeMode": "Proxy Routing Mode",
+      "proxyTarget": "Target Node or Proxy Group",
+      "proxyTargetHint": "Select from current profile or enter a provider node name",
+      "ruleSetTarget": "Custom Rule Set",
+      "targetHosts": "Target Hosts / Domains (TCP)",
+      "targetHostsHint": "* for all, or ; separated IPs/domains",
+      "targetPorts": "Target Ports (TCP)",
+      "targetPortsHint": "* for all, or comma-separated ports/ranges (80,443)"
+    },
+    "ruleSets": {
+      "title": "Custom Rule Sets",
+      "subtitle": "Define independent Mihomo rule lists that can be assigned to specific applications.",
+      "add": "Add Rule Set",
+      "edit": "Edit Rule Set",
+      "count": "{{count}} rules",
+      "empty": "No custom rule sets yet. Create one to route an application with its own rule list.",
+      "nameLabel": "Rule Set Name",
+      "nameRequired": "Please enter a rule set name.",
+      "rulesLabel": "Mihomo Rules (one per line)",
+      "rulesHint": "Standard Mihomo rule syntax, e.g. DOMAIN-SUFFIX,openai.com,Proxy",
+      "inUseError": "This rule set is still referenced by one or more app rules."
+    },
+    "logs": {
+      "title": "ProxyBridge CLI Logs",
+      "empty": "No logs yet."
+    },
+    "dialog": {
+      "cancel": "Cancel",
+      "save": "Save"
+    }
   }
 }
