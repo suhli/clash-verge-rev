@@ -37,6 +37,15 @@ export async function copyClashEnv() {
 export const getApplicationProxy = commands.getApplicationProxy
 export const setApplicationProxy = commands.saveApplicationProxy
 export const listApplicationProxyApps = commands.listApplicationProxyApps
+export const checkProxyBridgeUpdate = commands.checkProxybridgeUpdate
+export const downloadProxyBridgeInstaller =
+  commands.downloadProxybridgeInstaller
+export const cancelProxyBridgeDownload = commands.cancelProxybridgeDownload
+export const installProxyBridgePackage = commands.installProxybridgePackage
+export const requestProxyBridgeExtensionApproval =
+  commands.requestProxybridgeExtensionApproval
+export const openProxyBridgeExtensionSettings =
+  commands.openProxybridgeExtensionSettings
 
 export async function getProfiles(): Promise<IProfilesConfig> {
   return commands.getProfiles()

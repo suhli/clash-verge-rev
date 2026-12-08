@@ -12,10 +12,22 @@ export const commands = {
     __TAURI_INVOKE<ListenerProbeOutcome>('probe_listener', { request }),
   getApplicationProxy: () =>
     __TAURI_INVOKE<JsonValue | null>('get_application_proxy'),
-  saveApplicationProxy: (settings: JsonValue) =>
-    __TAURI_INVOKE<JsonValue>('save_application_proxy', { settings }),
+  saveApplicationProxy: (settings: AppProxyJson) =>
+    __TAURI_INVOKE<AppProxyJson>('save_application_proxy', { settings }),
   listApplicationProxyApps: () =>
-    __TAURI_INVOKE<JsonValue>('list_application_proxy_apps'),
+    __TAURI_INVOKE<AppProxyJson>('list_application_proxy_apps'),
+  checkProxybridgeUpdate: () =>
+    __TAURI_INVOKE<AppProxyJson>('check_proxybridge_update'),
+  downloadProxybridgeInstaller: (version: string | null) =>
+    __TAURI_INVOKE<AppProxyJson>('download_proxybridge_installer', { version }),
+  cancelProxybridgeDownload: () =>
+    __TAURI_INVOKE<AppProxyJson>('cancel_proxybridge_download'),
+  installProxybridgePackage: () =>
+    __TAURI_INVOKE<AppProxyJson>('install_proxybridge_package'),
+  requestProxybridgeExtensionApproval: () =>
+    __TAURI_INVOKE<AppProxyJson>('request_proxybridge_extension_approval'),
+  openProxybridgeExtensionSettings: () =>
+    __TAURI_INVOKE<null>('open_proxybridge_extension_settings'),
   saveProxyPorts: (settings: ProxyPortSettings) =>
     __TAURI_INVOKE<SaveProxyPortsOutcome>('save_proxy_ports', { settings }),
   getSysProxy: () => __TAURI_INVOKE<SystemProxy>('get_sys_proxy'),
@@ -235,6 +247,8 @@ export const commands = {
 }
 
 /* Types */
+export type AppProxyJson = JsonValue
+
 export type AutoProxy = {
   enable: boolean
   url: string

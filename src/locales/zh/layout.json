@@ -63,15 +63,22 @@
     "refresh": "刷新状态",
     "unavailable": "应用代理仅在 macOS ProxyBridge 构建版本中可用。",
     "install": {
-      "missingTitle": "请先安装 macOS 版 ProxyBridge",
-      "missingDescription": "Clash Verge 通过调用 /Applications 下官方已签名的 ProxyBridge.app 实现免签名的分应用透明代理。请先前往 GitHub 下载 macOS .pkg 安装包（或使用 Homebrew 安装），首次使用时按提示在「系统设置 → 隐私与安全性」中允许系统扩展，并退出 ProxyBridge 图形界面后再启用。",
-      "downloadButton": "前往 GitHub 下载",
+      "missingTitle": "安装 macOS 版 ProxyBridge",
+      "missingDescription": "应用代理依赖 /Applications 中官方签名并经 Apple 公证的 ProxyBridge 引擎。点击下方按钮可直接从上游 GitHub Releases 下载校验并安装，随后完成一次性 macOS 网络扩展授权即可。",
+      "downloadButton": "下载并安装",
       "githubButton": "ProxyBridge GitHub",
       "recheck": "重新检测",
       "copyBrew": "复制 Homebrew 命令",
       "copiedBrew": "已复制 Homebrew 安装命令",
       "guiRunningTitle": "检测到 ProxyBridge 图形界面正在运行",
-      "guiRunningDescription": "请先从菜单栏退出 ProxyBridge.app，以便 Clash Verge 通过 CLI 接管系统扩展。"
+      "guiRunningDescription": "请先从菜单栏退出 ProxyBridge.app，以便 Clash Verge 通过 CLI 接管系统扩展。",
+      "incompatibleTitle": "ProxyBridge 版本不兼容",
+      "incompatibleDescription": "当前安装版本（{{installed}}）不兼容，Clash Verge 需要 {{min}} – {{max}}.x 版本。",
+      "downloadCompatibleButton": "下载兼容版本",
+      "invalidSignatureTitle": "ProxyBridge 签名校验失败",
+      "invalidSignatureDescription": "/Applications 中的 ProxyBridge 未通过官方 Apple Developer ID（Team {{team}}）签名校验，已阻止运行。",
+      "reinstallButton": "重新安装官方版本",
+      "manualFallback": "或通过 GitHub Releases / Homebrew 手动安装："
     },
     "warnings": {
       "tunConflict": "启用应用代理前请先关闭 TUN 模式。",
@@ -86,7 +93,9 @@
     "status": {
       "running": "运行中",
       "stopped": "已停止",
-      "secondaryCore": "副内核运行中（{{count}} 个入口）"
+      "secondaryCore": "副内核运行中（{{count}} 个入口）",
+      "waitingApproval": "等待授权",
+      "starting": "启动中…"
     },
     "actions": {
       "proxy": "代理",
@@ -149,6 +158,64 @@
     "dialog": {
       "cancel": "取消",
       "save": "保存"
+    },
+    "dependency": {
+      "sectionTitle": "依赖引擎与更新",
+      "checkUpdates": "检查更新",
+      "updateTo": "更新至 v{{version}}",
+      "updateAvailableTitle": "发现兼容的 ProxyBridge 更新（v{{version}}）",
+      "updateAvailableDescription": "当前版本：v{{current}}。更新时将先暂停应用代理，安装完成后自动恢复原有分流配置。",
+      "upToDate": "ProxyBridge 已是最新兼容版本",
+      "checking": "正在检查上游 GitHub 发行版…",
+      "downloading": "正在下载 ProxyBridge v{{version}}…",
+      "verifying": "正在校验官方签名、Team ID 及 Apple 公证状态…",
+      "installing": "正在调用 macOS 系统安装器，如弹出管理员授权提示请确认…",
+      "failed": "依赖下载或安装失败",
+      "cancelled": "已取消下载或安装。",
+      "retry": "重试",
+      "cancel": "取消",
+      "viaProxy": "通过代理",
+      "direct": "直连",
+      "installedVersion": "当前版本",
+      "compatibleRange": "兼容版本范围",
+      "availableVersion": "可用兼容版本",
+      "signatureLabel": "官方签名",
+      "signatureVerified": "已验证（Team {{team}}）",
+      "signatureInvalid": "异常",
+      "extensionLabel": "网络扩展",
+      "incompatibleSkipped": "已跳过较新的 v{{version}}，因其超出当前集成的兼容版本范围。",
+      "notInstalledShort": "未安装",
+      "readyShort": "已就绪",
+      "confirmTitle": "确认安装官方 ProxyBridge 安装包",
+      "confirmDescription": "该官方 macOS 安装包直接下载自 GitHub Releases，并已通过 Apple Developer ID 与公证校验。继续安装时，macOS 将请求管理员权限以将 ProxyBridge.app 安装到 /Applications。",
+      "confirmVersion": "版本",
+      "confirmAsset": "安装包",
+      "confirmSigner": "官方签名身份",
+      "confirmNotarized": "已通过 Apple 公证",
+      "confirmSha256": "SHA-256 校验值",
+      "confirmInstallButton": "确认安装",
+      "installSuccess": "ProxyBridge 安装成功",
+      "attribution": "外部依赖：ProxyBridge（{{license}}）",
+      "firstEnablePromptTitle": "需要安装 ProxyBridge 以启用应用代理",
+      "firstEnablePromptDescription": "当前尚未安装 ProxyBridge。是否立即下载并安装官方签名的 macOS 安装包？安装完成后将自动启用应用代理。",
+      "firstEnableConfirm": "下载并启用"
+    },
+    "extension": {
+      "needsApprovalTitle": "需要授权 macOS 网络扩展",
+      "needsApprovalDescription": "首次使用需要在 macOS 中一次性授权 ProxyBridge 系统扩展与透明代理配置。请点击下方「授权网络扩展」，然后在「系统设置 → 通用 → 登录项与扩展 → 网络扩展」（或「隐私与安全性」）中允许。",
+      "waitingApprovalTitle": "等待 macOS 系统扩展授权…",
+      "waitingApprovalDescription": "请在「系统设置 → 通用 → 登录项与扩展 → 网络扩展」（或「隐私与安全性」）中允许 ProxyBridge。授权完成后将自动恢复应用代理启动流程。",
+      "waitingNetworkTitle": "请允许 macOS 网络配置…",
+      "waitingNetworkDescription": "请在弹出的 macOS 透明代理配置提示中点击「允许」，完成后将自动启用应用代理。",
+      "needsRebootTitle": "需要重启 Mac 以完成系统扩展生效",
+      "needsRebootDescription": "macOS 将在重启后完成 ProxyBridge 系统扩展激活或更新，请重启 Mac 后再次使用应用代理。",
+      "authorizeButton": "授权网络扩展",
+      "openSettingsButton": "打开系统设置",
+      "statusAuthorized": "已授权",
+      "statusWaiting": "等待授权",
+      "statusNotApproved": "未授权",
+      "statusNeedsReboot": "需重启生效",
+      "statusUnknown": "未知"
     }
   }
 }

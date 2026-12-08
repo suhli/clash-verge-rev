@@ -3,6 +3,8 @@ import {
   AppsRounded,
   ArrowDownwardRounded,
   ArrowUpwardRounded,
+  CheckCircleOutlineRounded,
+  CloseRounded,
   ContentCopyRounded,
   DeleteOutlineRounded,
   DownloadRounded,
@@ -11,6 +13,9 @@ import {
   OpenInNewRounded,
   RefreshRounded,
   RuleFolderOutlined,
+  SettingsRounded,
+  SystemUpdateAltRounded,
+  VerifiedUserOutlined,
 } from '@mui/icons-material'
 import {
   Accordion,
@@ -30,6 +35,8 @@ import {
   FormControl,
   IconButton,
   InputLabel,
+  LinearProgress,
+  Link,
   List,
   ListItemButton,
   ListItemText,
@@ -49,16 +56,25 @@ import useSWR from 'swr'
 
 import { BaseEmpty, BasePage } from '@/components/base'
 import {
+  cancelProxyBridgeDependencyDownload,
+  checkProxyBridgeDependencyUpdate,
+  confirmInstallProxyBridge,
   listInstalledApps,
+  openMacosExtensionSettings,
+  PROXYBRIDGE_PROJECT_URL,
   PROXYBRIDGE_RELEASES_URL,
   readApplicationProxy,
+  requestProxyBridgeApproval,
   saveApplicationProxy,
+  startProxyBridgeDownload,
   type ApplicationAction,
   type ApplicationProtocol,
   type ApplicationRouteMode,
   type ApplicationRule,
   type ApplicationSettings,
   type CustomRuleSet,
+  type DependencyTaskPhase,
+  type ExtensionAuthStatus,
   type InstalledApp,
 } from '@/services/application-proxy'
 import { showNotice } from '@/services/notice-service'
@@ -111,15 +127,43 @@ const slugifyRuleSetId = (name: string, existingIds: Set<string>) => {
   return candidate
 }
 
+const formatBytes = (bytes: number): string => {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
+
+const isBusyDependencyPhase = (phase?: DependencyTaskPhase): boolean =>
+  phase === 'checking' ||
+  phase === 'downloading' ||
+  phase === 'verifying' ||
+  phase === 'installing'
+
 const ApplicationProxyPage = () => {
   const { t } = useTranslation()
   const { data, mutate, isLoading } = useSWR(
     'application-proxy',
     readApplicationProxy,
-    { refreshInterval: 2000 },
+    {
+      refreshInterval: (latest) => {
+        const phase = latest?.stats.dependency.phase
+        const ext = latest?.stats.proxybridge.extensionStatus
+        const cli = latest?.stats.proxybridge.cliPhase
+        return isBusyDependencyPhase(phase) ||
+          ext === 'waitingForApproval' ||
+          ext === 'waitingNetworkPermission' ||
+          cli === 'starting'
+          ? 500
+          : 2000
+      },
+    },
   )
 
   const [saving, setSaving] = useState(false)
+  const [depActionPending, setDepActionPending] = useState(false)
+  const [enableAfterSetup, setEnableAfterSetup] = useState(false)
+  const [firstEnableDialogOpen, setFirstEnableDialogOpen] = useState(false)
+
   const [ruleDialogOpen, setRuleDialogOpen] = useState(false)
   const [editingRuleIndex, setEditingRuleIndex] = useState<number | null>(null)
   const [ruleDraft, setRuleDraft] = useState<ApplicationRule>(defaultRuleDraft)
@@ -136,6 +180,8 @@ const ApplicationProxyPage = () => {
   const settings = data?.settings
   const stats = data?.stats
   const routingOptions = data?.routingOptions
+  const pb = stats?.proxybridge
+  const dep = stats?.dependency
 
   const proxyTargetOptions = useMemo(() => {
     const groups = routingOptions?.groups ?? []
@@ -166,14 +212,13 @@ const ApplicationProxyPage = () => {
     [mutate],
   )
 
-  const handleOpenDownload = useCallback(async () => {
-    const url = stats?.proxybridge.downloadUrl || PROXYBRIDGE_RELEASES_URL
+  const handleOpenExternal = useCallback(async (url: string) => {
     try {
       await openExternalUrl(url)
     } catch (error) {
       showNotice.error(error instanceof Error ? error.message : String(error))
     }
-  }, [stats?.proxybridge.downloadUrl])
+  }, [])
 
   const handleCopyBrew = useCallback(async () => {
     try {
@@ -187,6 +232,123 @@ const ApplicationProxyPage = () => {
   const handleRefresh = useCallback(() => {
     void mutate()
   }, [mutate])
+
+  const handleCheckUpdate = useCallback(async () => {
+    setDepActionPending(true)
+    try {
+      const next = await checkProxyBridgeDependencyUpdate()
+      await mutate()
+      if (next.error) {
+        showNotice.error(next.error)
+      } else if (!next.updateAvailable && pb?.installed) {
+        showNotice.info(t('layout.applicationProxy.dependency.upToDate'))
+      }
+    } catch (error) {
+      showNotice.error(error instanceof Error ? error.message : String(error))
+    } finally {
+      setDepActionPending(false)
+    }
+  }, [mutate, pb?.installed, t])
+
+  const handleStartDownload = useCallback(
+    async (version?: string | null) => {
+      setDepActionPending(true)
+      try {
+        await startProxyBridgeDownload(version)
+        await mutate()
+      } catch (error) {
+        showNotice.error(error instanceof Error ? error.message : String(error))
+      } finally {
+        setDepActionPending(false)
+      }
+    },
+    [mutate],
+  )
+
+  const handleCancelDownload = useCallback(async () => {
+    setDepActionPending(true)
+    setEnableAfterSetup(false)
+    try {
+      await cancelProxyBridgeDependencyDownload()
+      await mutate()
+    } catch (error) {
+      showNotice.error(error instanceof Error ? error.message : String(error))
+    } finally {
+      setDepActionPending(false)
+    }
+  }, [mutate])
+
+  const handleConfirmInstall = useCallback(async () => {
+    setDepActionPending(true)
+    try {
+      const nextView = await confirmInstallProxyBridge()
+      await mutate(nextView, { revalidate: false })
+      if (nextView.stats.proxybridge.installed) {
+        showNotice.success(
+          t('layout.applicationProxy.dependency.installSuccess'),
+        )
+      }
+      if (
+        enableAfterSetup &&
+        nextView.stats.proxybridge.installed &&
+        nextView.stats.proxybridge.compatible &&
+        nextView.stats.proxybridge.signatureValid &&
+        !nextView.stats.tunConflict &&
+        !nextView.settings.enabled
+      ) {
+        setEnableAfterSetup(false)
+        await persist({ ...nextView.settings, enabled: true })
+      }
+    } catch (error) {
+      showNotice.error(error instanceof Error ? error.message : String(error))
+      await mutate()
+    } finally {
+      setDepActionPending(false)
+    }
+  }, [enableAfterSetup, mutate, persist, t])
+
+  const handleRequestApproval = useCallback(async () => {
+    setDepActionPending(true)
+    try {
+      const nextView = await requestProxyBridgeApproval()
+      await mutate(nextView, { revalidate: false })
+    } catch (error) {
+      showNotice.error(error instanceof Error ? error.message : String(error))
+      await mutate()
+    } finally {
+      setDepActionPending(false)
+    }
+  }, [mutate])
+
+  const handleOpenExtensionSettings = useCallback(async () => {
+    try {
+      await openMacosExtensionSettings()
+    } catch (error) {
+      showNotice.error(error instanceof Error ? error.message : String(error))
+    }
+  }, [])
+
+  const handleToggleEnable = useCallback(
+    (checked: boolean) => {
+      if (!settings) return
+      if (
+        checked &&
+        pb &&
+        (!pb.installed || !pb.compatible || !pb.signatureValid)
+      ) {
+        setFirstEnableDialogOpen(true)
+        return
+      }
+      void persist({ ...settings, enabled: checked })
+    },
+    [pb, persist, settings],
+  )
+
+  const handleConfirmFirstEnable = useCallback(() => {
+    setFirstEnableDialogOpen(false)
+    setEnableAfterSetup(true)
+    void handleStartDownload()
+  }, [handleStartDownload])
 
   const openAppPicker = useCallback(async () => {
     setPickerOpen(true)
@@ -386,19 +548,91 @@ const ApplicationProxyPage = () => {
     }
   }
 
+  const formatExtensionStatus = useCallback(
+    (status?: ExtensionAuthStatus) => {
+      switch (status) {
+        case 'authorized':
+          return t('layout.applicationProxy.extension.statusAuthorized')
+        case 'waitingForApproval':
+        case 'waitingNetworkPermission':
+          return t('layout.applicationProxy.extension.statusWaiting')
+        case 'notApproved':
+          return t('layout.applicationProxy.extension.statusNotApproved')
+        case 'needsReboot':
+          return t('layout.applicationProxy.extension.statusNeedsReboot')
+        default:
+          return t('layout.applicationProxy.extension.statusUnknown')
+      }
+    },
+    [t],
+  )
+
+  const dependencyBusy = depActionPending || isBusyDependencyPhase(dep?.phase)
+  const needsSetupBanner =
+    pb !== undefined && (!pb.installed || !pb.compatible || !pb.signatureValid)
+  const needsExtensionBanner =
+    pb !== undefined &&
+    pb.installed &&
+    pb.compatible &&
+    pb.signatureValid &&
+    !pb.guiRunning &&
+    (pb.extensionStatus === 'notApproved' ||
+      pb.extensionStatus === 'waitingForApproval' ||
+      pb.extensionStatus === 'waitingNetworkPermission' ||
+      pb.extensionStatus === 'needsReboot')
+
+  const statusChip = useMemo(() => {
+    if (stats?.running) {
+      return {
+        color: 'success' as const,
+        label: t('layout.applicationProxy.status.running'),
+      }
+    }
+    if (
+      pb?.extensionStatus === 'waitingForApproval' ||
+      pb?.extensionStatus === 'waitingNetworkPermission'
+    ) {
+      return {
+        color: 'warning' as const,
+        label: t('layout.applicationProxy.status.waitingApproval'),
+      }
+    }
+    if (pb?.cliPhase === 'starting') {
+      return {
+        color: 'info' as const,
+        label: t('layout.applicationProxy.status.starting'),
+      }
+    }
+    return {
+      color: 'default' as const,
+      label: t('layout.applicationProxy.status.stopped'),
+    }
+  }, [pb?.cliPhase, pb?.extensionStatus, stats?.running, t])
+
+  const verifiedPkg = dep?.verifiedPackage
+  const confirmInstallOpen =
+    dep?.phase === 'awaitingInstallConfirm' && Boolean(verifiedPkg)
+
   return (
     <BasePage
       title={t('layout.applicationProxy.title')}
       header={
         <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
-          <Button
-            size="small"
-            variant="outlined"
-            startIcon={<OpenInNewRounded />}
-            onClick={handleOpenDownload}
-          >
-            {t('layout.applicationProxy.install.githubButton')}
-          </Button>
+          {dep?.updateAvailable && dep.availableRelease && !dependencyBusy && (
+            <Button
+              size="small"
+              variant="outlined"
+              color="primary"
+              startIcon={<SystemUpdateAltRounded />}
+              onClick={() =>
+                void handleStartDownload(dep.availableRelease?.version)
+              }
+            >
+              {t('layout.applicationProxy.dependency.updateTo', {
+                version: dep.availableRelease.version,
+              })}
+            </Button>
+          )}
           <Tooltip title={t('layout.applicationProxy.refresh')}>
             <IconButton size="small" onClick={handleRefresh}>
               <RefreshRounded fontSize="small" />
@@ -411,9 +645,12 @@ const ApplicationProxyPage = () => {
         <BaseEmpty text={t('layout.applicationProxy.unavailable')} />
       ) : (
         <Stack spacing={2} sx={{ pb: 2 }}>
-          {stats && !stats.proxybridge.installed && (
+          {/* Guided Dependency Setup Banner (hidden once installed, compatible, and verified) */}
+          {needsSetupBanner && pb && (
             <Alert
-              severity="warning"
+              severity={
+                pb.installed && !pb.signatureValid ? 'error' : 'warning'
+              }
               action={
                 <Stack
                   direction="row"
@@ -424,14 +661,22 @@ const ApplicationProxyPage = () => {
                     color="inherit"
                     size="small"
                     variant="outlined"
+                    disabled={dependencyBusy}
                     startIcon={<DownloadRounded />}
-                    onClick={handleOpenDownload}
+                    onClick={() => void handleStartDownload()}
                   >
-                    {t('layout.applicationProxy.install.downloadButton')}
+                    {!pb.installed
+                      ? t('layout.applicationProxy.install.downloadButton')
+                      : !pb.signatureValid
+                        ? t('layout.applicationProxy.install.reinstallButton')
+                        : t(
+                            'layout.applicationProxy.install.downloadCompatibleButton',
+                          )}
                   </Button>
                   <Button
                     color="inherit"
                     size="small"
+                    disabled={dependencyBusy}
                     startIcon={<RefreshRounded />}
                     onClick={handleRefresh}
                   >
@@ -441,12 +686,50 @@ const ApplicationProxyPage = () => {
               }
             >
               <AlertTitle>
-                {t('layout.applicationProxy.install.missingTitle')}
+                {!pb.installed
+                  ? t('layout.applicationProxy.install.missingTitle')
+                  : !pb.signatureValid
+                    ? t('layout.applicationProxy.install.invalidSignatureTitle')
+                    : t('layout.applicationProxy.install.incompatibleTitle')}
               </AlertTitle>
               <Typography variant="body2" sx={{ mb: 1 }}>
-                {t('layout.applicationProxy.install.missingDescription')}
+                {!pb.installed
+                  ? t('layout.applicationProxy.install.missingDescription')
+                  : !pb.signatureValid
+                    ? pb.signatureError ||
+                      t(
+                        'layout.applicationProxy.install.invalidSignatureDescription',
+                        { team: 'L4HJT32Z59' },
+                      )
+                    : t(
+                        'layout.applicationProxy.install.incompatibleDescription',
+                        {
+                          installed: pb.version || 'unknown',
+                          min: pb.minCompatibleVersion,
+                          max: pb.maxCompatibleMajor,
+                        },
+                      )}
               </Typography>
-              <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
+              <Stack
+                direction="row"
+                spacing={1}
+                sx={{ alignItems: 'center', flexWrap: 'wrap' }}
+              >
+                <Typography variant="caption" color="text.secondary">
+                  {t('layout.applicationProxy.install.manualFallback')}
+                </Typography>
+                <Link
+                  component="button"
+                  variant="caption"
+                  underline="hover"
+                  onClick={() =>
+                    void handleOpenExternal(
+                      pb.downloadUrl || PROXYBRIDGE_RELEASES_URL,
+                    )
+                  }
+                >
+                  {t('layout.applicationProxy.install.githubButton')}
+                </Link>
                 <Typography
                   variant="caption"
                   sx={{
@@ -468,7 +751,229 @@ const ApplicationProxyPage = () => {
             </Alert>
           )}
 
-          {stats?.proxybridge.installed && stats.proxybridge.guiRunning && (
+          {/* Active Download / Verify / Install Progress */}
+          {dep &&
+            (dep.phase === 'checking' ||
+              dep.phase === 'downloading' ||
+              dep.phase === 'verifying' ||
+              dep.phase === 'installing') && (
+              <Paper variant="outlined" sx={{ p: 2, borderRadius: 2 }}>
+                <Stack spacing={1.25}>
+                  <Stack
+                    direction="row"
+                    spacing={1}
+                    sx={{
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                    }}
+                  >
+                    <Stack
+                      direction="row"
+                      spacing={1}
+                      sx={{ alignItems: 'center', flexWrap: 'wrap' }}
+                    >
+                      <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                        {dep.phase === 'checking' &&
+                          t('layout.applicationProxy.dependency.checking')}
+                        {dep.phase === 'downloading' &&
+                          t('layout.applicationProxy.dependency.downloading', {
+                            version: dep.availableRelease?.version ?? '',
+                          })}
+                        {dep.phase === 'verifying' &&
+                          t('layout.applicationProxy.dependency.verifying')}
+                        {dep.phase === 'installing' &&
+                          t('layout.applicationProxy.dependency.installing')}
+                      </Typography>
+                      {dep.phase === 'downloading' &&
+                        dep.usedProxy !== null && (
+                          <Chip
+                            size="small"
+                            variant="outlined"
+                            label={
+                              dep.usedProxy
+                                ? t(
+                                    'layout.applicationProxy.dependency.viaProxy',
+                                  )
+                                : t('layout.applicationProxy.dependency.direct')
+                            }
+                          />
+                        )}
+                    </Stack>
+                    {dep.phase !== 'installing' && (
+                      <Button
+                        size="small"
+                        color="inherit"
+                        startIcon={<CloseRounded />}
+                        onClick={() => void handleCancelDownload()}
+                      >
+                        {t('layout.applicationProxy.dependency.cancel')}
+                      </Button>
+                    )}
+                  </Stack>
+                  <LinearProgress
+                    variant={
+                      dep.phase === 'downloading' &&
+                      dep.progressPercent !== null
+                        ? 'determinate'
+                        : 'indeterminate'
+                    }
+                    value={dep.progressPercent ?? undefined}
+                  />
+                  {dep.phase === 'downloading' && (
+                    <Typography variant="caption" color="text.secondary">
+                      {dep.totalBytes
+                        ? `${formatBytes(dep.downloadedBytes)} / ${formatBytes(dep.totalBytes)} (${dep.progressPercent ?? 0}%)`
+                        : formatBytes(dep.downloadedBytes)}
+                    </Typography>
+                  )}
+                </Stack>
+              </Paper>
+            )}
+
+          {dep?.phase === 'failed' && dep.error && (
+            <Alert
+              severity="error"
+              action={
+                <Button
+                  color="inherit"
+                  size="small"
+                  variant="outlined"
+                  disabled={dependencyBusy}
+                  onClick={() => void handleStartDownload()}
+                >
+                  {t('layout.applicationProxy.dependency.retry')}
+                </Button>
+              }
+            >
+              <AlertTitle>
+                {t('layout.applicationProxy.dependency.failed')}
+              </AlertTitle>
+              {dep.error}
+            </Alert>
+          )}
+
+          {dep?.phase === 'cancelled' && (
+            <Alert severity="info">
+              {t('layout.applicationProxy.dependency.cancelled')}
+            </Alert>
+          )}
+
+          {/* Available Compatible Update Banner (only shown when user checked and found one) */}
+          {pb?.installed &&
+            pb.compatible &&
+            pb.signatureValid &&
+            dep?.updateAvailable &&
+            dep.availableRelease &&
+            dep.phase === 'idle' && (
+              <Alert
+                severity="info"
+                action={
+                  <Button
+                    color="inherit"
+                    size="small"
+                    variant="outlined"
+                    disabled={dependencyBusy}
+                    startIcon={<SystemUpdateAltRounded />}
+                    onClick={() =>
+                      void handleStartDownload(dep.availableRelease?.version)
+                    }
+                  >
+                    {t('layout.applicationProxy.dependency.updateTo', {
+                      version: dep.availableRelease.version,
+                    })}
+                  </Button>
+                }
+              >
+                <AlertTitle>
+                  {t(
+                    'layout.applicationProxy.dependency.updateAvailableTitle',
+                    {
+                      version: dep.availableRelease.version,
+                    },
+                  )}
+                </AlertTitle>
+                {t(
+                  'layout.applicationProxy.dependency.updateAvailableDescription',
+                  { current: pb.version ?? '-' },
+                )}
+              </Alert>
+            )}
+
+          {/* Network Extension Authorization Guidance */}
+          {needsExtensionBanner && pb && (
+            <Alert
+              severity={
+                pb.extensionStatus === 'needsReboot' ? 'warning' : 'info'
+              }
+              action={
+                <Stack
+                  direction="row"
+                  spacing={1}
+                  sx={{ alignItems: 'center' }}
+                >
+                  {pb.extensionStatus === 'notApproved' && (
+                    <Button
+                      color="inherit"
+                      size="small"
+                      variant="outlined"
+                      disabled={depActionPending}
+                      onClick={() => void handleRequestApproval()}
+                    >
+                      {t('layout.applicationProxy.extension.authorizeButton')}
+                    </Button>
+                  )}
+                  {pb.extensionStatus !== 'needsReboot' && (
+                    <Button
+                      color="inherit"
+                      size="small"
+                      variant="outlined"
+                      startIcon={<SettingsRounded />}
+                      onClick={() => void handleOpenExtensionSettings()}
+                    >
+                      {t(
+                        'layout.applicationProxy.extension.openSettingsButton',
+                      )}
+                    </Button>
+                  )}
+                </Stack>
+              }
+            >
+              <AlertTitle>
+                {pb.extensionStatus === 'waitingForApproval'
+                  ? t('layout.applicationProxy.extension.waitingApprovalTitle')
+                  : pb.extensionStatus === 'waitingNetworkPermission'
+                    ? t('layout.applicationProxy.extension.waitingNetworkTitle')
+                    : pb.extensionStatus === 'needsReboot'
+                      ? t('layout.applicationProxy.extension.needsRebootTitle')
+                      : t(
+                          'layout.applicationProxy.extension.needsApprovalTitle',
+                        )}
+              </AlertTitle>
+              <Typography variant="body2">
+                {pb.extensionStatus === 'waitingForApproval'
+                  ? t(
+                      'layout.applicationProxy.extension.waitingApprovalDescription',
+                    )
+                  : pb.extensionStatus === 'waitingNetworkPermission'
+                    ? t(
+                        'layout.applicationProxy.extension.waitingNetworkDescription',
+                      )
+                    : pb.extensionStatus === 'needsReboot'
+                      ? t(
+                          'layout.applicationProxy.extension.needsRebootDescription',
+                        )
+                      : t(
+                          'layout.applicationProxy.extension.needsApprovalDescription',
+                        )}
+              </Typography>
+              {(pb.extensionStatus === 'waitingForApproval' ||
+                pb.extensionStatus === 'waitingNetworkPermission') && (
+                <LinearProgress sx={{ mt: 1 }} />
+              )}
+            </Alert>
+          )}
+
+          {pb?.installed && pb.guiRunning && (
             <Alert severity="warning">
               <AlertTitle>
                 {t('layout.applicationProxy.install.guiRunningTitle')}
@@ -505,27 +1010,16 @@ const ApplicationProxyPage = () => {
                 <Stack
                   direction="row"
                   spacing={1}
-                  sx={{ alignItems: 'center' }}
+                  sx={{ alignItems: 'center', flexWrap: 'wrap' }}
                 >
                   <Typography variant="subtitle1" sx={{ fontWeight: 600 }}>
                     {t('layout.applicationProxy.control.enableTitle')}
                   </Typography>
                   <Chip
                     size="small"
-                    color={stats?.running ? 'success' : 'default'}
-                    label={
-                      stats?.running
-                        ? t('layout.applicationProxy.status.running')
-                        : t('layout.applicationProxy.status.stopped')
-                    }
+                    color={statusChip.color}
+                    label={statusChip.label}
                   />
-                  {stats?.proxybridge.installed && (
-                    <Chip
-                      size="small"
-                      variant="outlined"
-                      label={`ProxyBridge ${stats.proxybridge.version ? `v${stats.proxybridge.version}` : ''}`.trim()}
-                    />
-                  )}
                   {stats?.secondaryCoreRunning && (
                     <Chip
                       size="small"
@@ -544,16 +1038,9 @@ const ApplicationProxyPage = () => {
               <Switch
                 checked={settings?.enabled ?? false}
                 disabled={
-                  saving ||
-                  !settings ||
-                  !stats?.proxybridge.installed ||
-                  stats?.tunConflict
+                  saving || dependencyBusy || !settings || stats?.tunConflict
                 }
-                onChange={(_, checked) => {
-                  if (settings) {
-                    void persist({ ...settings, enabled: checked })
-                  }
-                }}
+                onChange={(_, checked) => handleToggleEnable(checked)}
               />
             </Stack>
 
@@ -857,6 +1344,195 @@ const ApplicationProxyPage = () => {
             )}
           </Paper>
 
+          {/* Collapsed Engine & Updates Section (keeps daily usage clean) */}
+          {pb && dep && (
+            <Accordion variant="outlined" sx={{ borderRadius: 2 }}>
+              <AccordionSummary expandIcon={<ExpandMoreRounded />}>
+                <Stack
+                  direction="row"
+                  spacing={1}
+                  sx={{ alignItems: 'center', flexWrap: 'wrap' }}
+                >
+                  <Typography variant="subtitle2">
+                    {t('layout.applicationProxy.dependency.sectionTitle')}
+                  </Typography>
+                  <Chip
+                    size="small"
+                    variant="outlined"
+                    color={pb.status === 'ready' ? 'success' : 'default'}
+                    label={
+                      pb.installed && pb.version
+                        ? `${pb.status === 'ready' ? t('layout.applicationProxy.dependency.readyShort') : ''} v${pb.version}`.trim()
+                        : t(
+                            'layout.applicationProxy.dependency.notInstalledShort',
+                          )
+                    }
+                  />
+                  {dep.updateAvailable && dep.availableRelease && (
+                    <Chip
+                      size="small"
+                      color="info"
+                      label={t('layout.applicationProxy.dependency.updateTo', {
+                        version: dep.availableRelease.version,
+                      })}
+                    />
+                  )}
+                </Stack>
+              </AccordionSummary>
+              <AccordionDetails>
+                <Stack spacing={1.5}>
+                  <Stack
+                    direction={{ xs: 'column', sm: 'row' }}
+                    spacing={2}
+                    sx={{ flexWrap: 'wrap' }}
+                  >
+                    <Box>
+                      <Typography variant="caption" color="text.secondary">
+                        {t(
+                          'layout.applicationProxy.dependency.installedVersion',
+                        )}
+                      </Typography>
+                      <Typography variant="body2">
+                        {pb.installed
+                          ? `v${pb.version ?? 'unknown'}`
+                          : t(
+                              'layout.applicationProxy.dependency.notInstalledShort',
+                            )}
+                      </Typography>
+                    </Box>
+                    <Box>
+                      <Typography variant="caption" color="text.secondary">
+                        {t(
+                          'layout.applicationProxy.dependency.compatibleRange',
+                        )}
+                      </Typography>
+                      <Typography variant="body2">
+                        {pb.minCompatibleVersion} – {pb.maxCompatibleMajor}.x
+                      </Typography>
+                    </Box>
+                    {dep.availableRelease && (
+                      <Box>
+                        <Typography variant="caption" color="text.secondary">
+                          {t(
+                            'layout.applicationProxy.dependency.availableVersion',
+                          )}
+                        </Typography>
+                        <Typography variant="body2">
+                          v{dep.availableRelease.version}
+                        </Typography>
+                      </Box>
+                    )}
+                    {pb.installed && (
+                      <Box>
+                        <Typography variant="caption" color="text.secondary">
+                          {t(
+                            'layout.applicationProxy.dependency.signatureLabel',
+                          )}
+                        </Typography>
+                        <Typography variant="body2">
+                          {pb.signatureValid
+                            ? t(
+                                'layout.applicationProxy.dependency.signatureVerified',
+                                { team: pb.signatureTeamId ?? 'L4HJT32Z59' },
+                              )
+                            : t(
+                                'layout.applicationProxy.dependency.signatureInvalid',
+                              )}
+                        </Typography>
+                      </Box>
+                    )}
+                    {pb.installed && (
+                      <Box>
+                        <Typography variant="caption" color="text.secondary">
+                          {t(
+                            'layout.applicationProxy.dependency.extensionLabel',
+                          )}
+                        </Typography>
+                        <Typography variant="body2">
+                          {formatExtensionStatus(pb.extensionStatus)}
+                        </Typography>
+                      </Box>
+                    )}
+                  </Stack>
+
+                  {dep.latestIncompatibleVersion && (
+                    <Typography variant="caption" color="text.secondary">
+                      {t(
+                        'layout.applicationProxy.dependency.incompatibleSkipped',
+                        { version: dep.latestIncompatibleVersion },
+                      )}
+                    </Typography>
+                  )}
+
+                  <Stack
+                    direction="row"
+                    spacing={1}
+                    sx={{ flexWrap: 'wrap', alignItems: 'center' }}
+                  >
+                    <Button
+                      size="small"
+                      variant="outlined"
+                      disabled={dependencyBusy}
+                      startIcon={<RefreshRounded />}
+                      onClick={() => void handleCheckUpdate()}
+                    >
+                      {t('layout.applicationProxy.dependency.checkUpdates')}
+                    </Button>
+                    {dep.updateAvailable && dep.availableRelease && (
+                      <Button
+                        size="small"
+                        variant="contained"
+                        disabled={dependencyBusy}
+                        startIcon={<SystemUpdateAltRounded />}
+                        onClick={() =>
+                          void handleStartDownload(
+                            dep.availableRelease?.version,
+                          )
+                        }
+                      >
+                        {t('layout.applicationProxy.dependency.updateTo', {
+                          version: dep.availableRelease.version,
+                        })}
+                      </Button>
+                    )}
+                    {pb.installed && (
+                      <Button
+                        size="small"
+                        variant="outlined"
+                        startIcon={<SettingsRounded />}
+                        onClick={() => void handleOpenExtensionSettings()}
+                      >
+                        {t(
+                          'layout.applicationProxy.extension.openSettingsButton',
+                        )}
+                      </Button>
+                    )}
+                    <Button
+                      size="small"
+                      variant="text"
+                      startIcon={<OpenInNewRounded />}
+                      onClick={() =>
+                        void handleOpenExternal(
+                          dep.projectUrl || PROXYBRIDGE_PROJECT_URL,
+                        )
+                      }
+                    >
+                      {t('layout.applicationProxy.install.githubButton')}
+                    </Button>
+                  </Stack>
+
+                  <Divider />
+
+                  <Typography variant="caption" color="text.secondary">
+                    {t('layout.applicationProxy.dependency.attribution', {
+                      license: dep.licenseNotice,
+                    })}
+                  </Typography>
+                </Stack>
+              </AccordionDetails>
+            </Accordion>
+          )}
+
           {/* ProxyBridge CLI Logs */}
           <Accordion variant="outlined" sx={{ borderRadius: 2 }}>
             <AccordionSummary expandIcon={<ExpandMoreRounded />}>
@@ -893,6 +1569,150 @@ const ApplicationProxyPage = () => {
           </Accordion>
         </Stack>
       )}
+
+      {/* First-Time Enable Setup Confirmation Dialog */}
+      <Dialog
+        open={firstEnableDialogOpen}
+        onClose={() => setFirstEnableDialogOpen(false)}
+        fullWidth
+        maxWidth="xs"
+      >
+        <DialogTitle>
+          {t('layout.applicationProxy.dependency.firstEnablePromptTitle')}
+        </DialogTitle>
+        <DialogContent>
+          <Typography variant="body2" color="text.secondary">
+            {t(
+              'layout.applicationProxy.dependency.firstEnablePromptDescription',
+            )}
+          </Typography>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setFirstEnableDialogOpen(false)}>
+            {t('layout.applicationProxy.dialog.cancel')}
+          </Button>
+          <Button
+            variant="contained"
+            startIcon={<DownloadRounded />}
+            onClick={handleConfirmFirstEnable}
+          >
+            {t('layout.applicationProxy.dependency.firstEnableConfirm')}
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      {/* Verified Package Pre-Install Confirmation Dialog */}
+      <Dialog
+        open={confirmInstallOpen}
+        onClose={() => {
+          if (!dependencyBusy) void handleCancelDownload()
+        }}
+        fullWidth
+        maxWidth="sm"
+      >
+        <DialogTitle>
+          <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
+            <VerifiedUserOutlined color="success" />
+            <span>{t('layout.applicationProxy.dependency.confirmTitle')}</span>
+          </Stack>
+        </DialogTitle>
+        <DialogContent>
+          <Stack spacing={1.5} sx={{ mt: 0.5 }}>
+            <Typography variant="body2" color="text.secondary">
+              {t('layout.applicationProxy.dependency.confirmDescription')}
+            </Typography>
+            {verifiedPkg && (
+              <Paper variant="outlined" sx={{ p: 1.5, borderRadius: 1.5 }}>
+                <Stack spacing={0.75}>
+                  <Stack
+                    direction="row"
+                    spacing={1}
+                    sx={{ justifyContent: 'space-between' }}
+                  >
+                    <Typography variant="caption" color="text.secondary">
+                      {t('layout.applicationProxy.dependency.confirmVersion')}
+                    </Typography>
+                    <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                      v{verifiedPkg.version}
+                    </Typography>
+                  </Stack>
+                  <Stack
+                    direction="row"
+                    spacing={1}
+                    sx={{ justifyContent: 'space-between' }}
+                  >
+                    <Typography variant="caption" color="text.secondary">
+                      {t('layout.applicationProxy.dependency.confirmAsset')}
+                    </Typography>
+                    <Typography
+                      variant="caption"
+                      sx={{ fontFamily: 'monospace' }}
+                    >
+                      {verifiedPkg.assetName}
+                    </Typography>
+                  </Stack>
+                  <Stack
+                    direction="row"
+                    spacing={1}
+                    sx={{ justifyContent: 'space-between' }}
+                  >
+                    <Typography variant="caption" color="text.secondary">
+                      {t('layout.applicationProxy.dependency.confirmSigner')}
+                    </Typography>
+                    <Typography variant="caption">
+                      {verifiedPkg.signerAuthority}
+                    </Typography>
+                  </Stack>
+                  {verifiedPkg.notarized && (
+                    <Stack
+                      direction="row"
+                      spacing={0.5}
+                      sx={{ alignItems: 'center', color: 'success.main' }}
+                    >
+                      <CheckCircleOutlineRounded fontSize="small" />
+                      <Typography variant="caption" sx={{ fontWeight: 600 }}>
+                        {t(
+                          'layout.applicationProxy.dependency.confirmNotarized',
+                        )}
+                      </Typography>
+                    </Stack>
+                  )}
+                  <Box>
+                    <Typography variant="caption" color="text.secondary">
+                      {t('layout.applicationProxy.dependency.confirmSha256')}
+                    </Typography>
+                    <Typography
+                      variant="caption"
+                      sx={{
+                        display: 'block',
+                        fontFamily: 'monospace',
+                        wordBreak: 'break-all',
+                      }}
+                    >
+                      {verifiedPkg.sha256}
+                    </Typography>
+                  </Box>
+                </Stack>
+              </Paper>
+            )}
+          </Stack>
+        </DialogContent>
+        <DialogActions>
+          <Button
+            disabled={dependencyBusy}
+            onClick={() => void handleCancelDownload()}
+          >
+            {t('layout.applicationProxy.dialog.cancel')}
+          </Button>
+          <Button
+            variant="contained"
+            disabled={dependencyBusy}
+            onClick={() => void handleConfirmInstall()}
+          >
+            {t('layout.applicationProxy.dependency.confirmInstallButton')}
+          </Button>
+        </DialogActions>
+      </Dialog>
 
       {/* Installed macOS App Picker Dialog */}
       <Dialog

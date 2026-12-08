@@ -63,15 +63,22 @@
     "refresh": "Refresh status",
     "unavailable": "Application Proxy is only available in macOS ProxyBridge builds.",
     "install": {
-      "missingTitle": "Install ProxyBridge for macOS first",
-      "missingDescription": "Clash Verge uses the official signed ProxyBridge.app in /Applications to route traffic per application without requiring Apple developer signing. Download the macOS .pkg installer from GitHub (or install via Homebrew), open ProxyBridge once if needed to approve its System Extension in System Settings -> Privacy & Security, and quit the ProxyBridge GUI before enabling.",
-      "downloadButton": "Download on GitHub",
+      "missingTitle": "Install ProxyBridge for macOS",
+      "missingDescription": "Application Proxy uses the official Apple-notarized ProxyBridge engine in /Applications. Download and install the verified official package directly from GitHub Releases, then complete the one-time macOS Network Extension approval.",
+      "downloadButton": "Download & Install",
       "githubButton": "ProxyBridge GitHub",
       "recheck": "Re-check",
       "copyBrew": "Copy Homebrew command",
       "copiedBrew": "Copied Homebrew command to clipboard",
       "guiRunningTitle": "ProxyBridge GUI is currently running",
-      "guiRunningDescription": "Quit ProxyBridge.app from the menu bar so Clash Verge can control the system extension via CLI."
+      "guiRunningDescription": "Quit ProxyBridge.app from the menu bar so Clash Verge can control the system extension via CLI.",
+      "incompatibleTitle": "Incompatible ProxyBridge version",
+      "incompatibleDescription": "Installed version {{installed}} is not supported. Clash Verge requires version {{min}} – {{max}}.x.",
+      "downloadCompatibleButton": "Download Compatible Version",
+      "invalidSignatureTitle": "ProxyBridge signature verification failed",
+      "invalidSignatureDescription": "The app in /Applications did not pass official Apple Developer ID (Team {{team}}) verification and will not be executed.",
+      "reinstallButton": "Reinstall Official Version",
+      "manualFallback": "Or install manually via GitHub Releases / Homebrew:"
     },
     "warnings": {
       "tunConflict": "Turn off TUN mode before enabling Application Proxy.",
@@ -86,7 +93,9 @@
     "status": {
       "running": "Running",
       "stopped": "Stopped",
-      "secondaryCore": "Secondary Core ({{count}} listeners)"
+      "secondaryCore": "Secondary Core ({{count}} listeners)",
+      "waitingApproval": "Waiting for Authorization",
+      "starting": "Starting…"
     },
     "actions": {
       "proxy": "Proxy",
@@ -149,6 +158,64 @@
     "dialog": {
       "cancel": "Cancel",
       "save": "Save"
+    },
+    "dependency": {
+      "sectionTitle": "Engine & Updates",
+      "checkUpdates": "Check for Updates",
+      "updateTo": "Update to v{{version}}",
+      "updateAvailableTitle": "Compatible ProxyBridge update available (v{{version}})",
+      "updateAvailableDescription": "Current version: v{{current}}. Updating will pause Application Proxy during installation and automatically restore your rules afterward.",
+      "upToDate": "ProxyBridge is up to date",
+      "checking": "Checking upstream GitHub releases…",
+      "downloading": "Downloading ProxyBridge v{{version}}…",
+      "verifying": "Verifying official signature, Team ID, and Apple notarization…",
+      "installing": "Installing ProxyBridge… Approve the macOS administrator prompt if shown.",
+      "failed": "Dependency operation failed",
+      "cancelled": "Download or installation was cancelled.",
+      "retry": "Retry",
+      "cancel": "Cancel",
+      "viaProxy": "Via Proxy",
+      "direct": "Direct",
+      "installedVersion": "Installed Version",
+      "compatibleRange": "Compatible Range",
+      "availableVersion": "Latest Compatible",
+      "signatureLabel": "Official Signature",
+      "signatureVerified": "Verified (Team {{team}})",
+      "signatureInvalid": "Invalid",
+      "extensionLabel": "Network Extension",
+      "incompatibleSkipped": "Newer v{{version}} was skipped because it is outside the verified compatible range.",
+      "notInstalledShort": "Not Installed",
+      "readyShort": "Ready",
+      "confirmTitle": "Install Official ProxyBridge Package",
+      "confirmDescription": "This official macOS installer package was downloaded directly from GitHub Releases and verified against Apple Developer ID and notarization. macOS will ask for administrator permission to install ProxyBridge.app into /Applications.",
+      "confirmVersion": "Version",
+      "confirmAsset": "Package",
+      "confirmSigner": "Verified Signer",
+      "confirmNotarized": "Apple Notarized",
+      "confirmSha256": "SHA-256",
+      "confirmInstallButton": "Install Now",
+      "installSuccess": "ProxyBridge installed successfully",
+      "attribution": "External dependency: ProxyBridge ({{license}})",
+      "firstEnablePromptTitle": "Install ProxyBridge to Enable Application Proxy",
+      "firstEnablePromptDescription": "ProxyBridge is not installed yet. Download and install the official signed macOS package now? Application Proxy will be enabled automatically after setup.",
+      "firstEnableConfirm": "Download & Enable"
+    },
+    "extension": {
+      "needsApprovalTitle": "Network Extension authorization required",
+      "needsApprovalDescription": "macOS requires one-time approval for the ProxyBridge System Extension and Transparent Proxy configuration. Click Authorize below, then allow it in System Settings → General → Login Items & Extensions → Network Extension (or Privacy & Security).",
+      "waitingApprovalTitle": "Waiting for System Extension approval…",
+      "waitingApprovalDescription": "Open System Settings → General → Login Items & Extensions → Network Extension (or Privacy & Security) and allow ProxyBridge. Application Proxy will resume automatically once approved.",
+      "waitingNetworkTitle": "Allow macOS Network Configuration…",
+      "waitingNetworkDescription": "Click Allow on the macOS Transparent Proxy permission dialog to finish activating Application Proxy.",
+      "needsRebootTitle": "Restart required to finish activating extension",
+      "needsRebootDescription": "macOS scheduled the ProxyBridge System Extension update to complete after a restart. Restart your Mac and re-enable Application Proxy.",
+      "authorizeButton": "Authorize Network Extension",
+      "openSettingsButton": "Open System Settings",
+      "statusAuthorized": "Authorized",
+      "statusWaiting": "Waiting for Approval",
+      "statusNotApproved": "Not Authorized",
+      "statusNeedsReboot": "Restart Required",
+      "statusUnknown": "Unknown"
     }
   }
 }

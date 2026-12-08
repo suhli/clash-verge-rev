@@ -206,9 +206,67 @@ export interface TranslationResources {
           sendDomainDescription: string
           sendDomainTitle: string
         }
+        dependency: {
+          attribution: string
+          availableVersion: string
+          cancel: string
+          cancelled: string
+          checking: string
+          checkUpdates: string
+          compatibleRange: string
+          confirmAsset: string
+          confirmDescription: string
+          confirmInstallButton: string
+          confirmNotarized: string
+          confirmSha256: string
+          confirmSigner: string
+          confirmTitle: string
+          confirmVersion: string
+          direct: string
+          downloading: string
+          extensionLabel: string
+          failed: string
+          firstEnableConfirm: string
+          firstEnablePromptDescription: string
+          firstEnablePromptTitle: string
+          incompatibleSkipped: string
+          installedVersion: string
+          installing: string
+          installSuccess: string
+          notInstalledShort: string
+          readyShort: string
+          retry: string
+          sectionTitle: string
+          signatureInvalid: string
+          signatureLabel: string
+          signatureVerified: string
+          updateAvailableDescription: string
+          updateAvailableTitle: string
+          updateTo: string
+          upToDate: string
+          verifying: string
+          viaProxy: string
+        }
         dialog: {
           cancel: string
           save: string
+        }
+        extension: {
+          authorizeButton: string
+          needsApprovalDescription: string
+          needsApprovalTitle: string
+          needsRebootDescription: string
+          needsRebootTitle: string
+          openSettingsButton: string
+          statusAuthorized: string
+          statusNeedsReboot: string
+          statusNotApproved: string
+          statusUnknown: string
+          statusWaiting: string
+          waitingApprovalDescription: string
+          waitingApprovalTitle: string
+          waitingNetworkDescription: string
+          waitingNetworkTitle: string
         }
         fields: {
           action: string
@@ -229,12 +287,19 @@ export interface TranslationResources {
           copiedBrew: string
           copyBrew: string
           downloadButton: string
+          downloadCompatibleButton: string
           githubButton: string
           guiRunningDescription: string
           guiRunningTitle: string
+          incompatibleDescription: string
+          incompatibleTitle: string
+          invalidSignatureDescription: string
+          invalidSignatureTitle: string
+          manualFallback: string
           missingDescription: string
           missingTitle: string
           recheck: string
+          reinstallButton: string
         }
         logs: {
           empty: string
@@ -278,7 +343,9 @@ export interface TranslationResources {
         status: {
           running: string
           secondaryCore: string
+          starting: string
           stopped: string
+          waitingApproval: string
         }
         title: string
         unavailable: string

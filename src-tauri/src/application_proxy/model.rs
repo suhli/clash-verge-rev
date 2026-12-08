@@ -2,7 +2,14 @@ use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+pub const PROXYBRIDGE_PROJECT_URL: &str = "https://github.com/InterceptSuite/ProxyBridge";
 pub const PROXYBRIDGE_DOWNLOAD_URL: &str = "https://github.com/InterceptSuite/ProxyBridge/releases";
+pub const PROXYBRIDGE_LICENSE_NOTICE: &str = "MIT License — Copyright (c) 2025 Anof-cyber/InterceptSuite";
+pub const PROXYBRIDGE_MIN_COMPATIBLE_VERSION: &str = "4.1.0";
+pub const PROXYBRIDGE_MAX_COMPATIBLE_MAJOR: u64 = 4;
+pub const PROXYBRIDGE_BUNDLE_ID: &str = "com.interceptsuite.ProxyBridge";
+pub const PROXYBRIDGE_EXTENSION_ID: &str = "com.interceptsuite.ProxyBridge.extension";
+pub const PROXYBRIDGE_TEAM_ID: &str = "L4HJT32Z59";
 pub const MAX_RULES: usize = 500;
 pub const MAX_RULE_SETS: usize = 100;
 pub const MAX_RULES_PER_SET: usize = 5000;
@@ -117,6 +124,120 @@ pub struct Stored {
     pub last_id: u32,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DependencyHealthStatus {
+    #[default]
+    NotInstalled,
+    Ready,
+    IncompatibleVersion,
+    InvalidSignature,
+    ExtensionNeedsApproval,
+    RuntimeError,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExtensionAuthStatus {
+    #[default]
+    Unknown,
+    NotApproved,
+    WaitingForApproval,
+    WaitingNetworkPermission,
+    Authorized,
+    NeedsReboot,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CliLifecyclePhase {
+    #[default]
+    Stopped,
+    Starting,
+    WaitingExtensionApproval,
+    WaitingNetworkPermission,
+    Active,
+    NeedsReboot,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DependencyTaskPhase {
+    #[default]
+    Idle,
+    Checking,
+    Downloading,
+    Verifying,
+    AwaitingInstallConfirm,
+    Installing,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompatibleReleaseInfo {
+    pub version: String,
+    pub tag: String,
+    pub asset_name: String,
+    pub download_url: String,
+    pub release_url: String,
+    pub size_bytes: Option<u64>,
+    pub sha256: Option<String>,
+    pub published_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifiedPackageInfo {
+    pub version: String,
+    pub asset_name: String,
+    pub sha256: String,
+    pub expected_sha256: Option<String>,
+    pub signer_authority: String,
+    pub team_id: String,
+    pub notarized: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DependencySnapshot {
+    pub phase: DependencyTaskPhase,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub progress_percent: Option<u8>,
+    pub used_proxy: Option<bool>,
+    pub available_release: Option<CompatibleReleaseInfo>,
+    pub verified_package: Option<VerifiedPackageInfo>,
+    pub update_available: bool,
+    pub latest_incompatible_version: Option<String>,
+    pub last_checked_at: Option<String>,
+    pub error: Option<String>,
+    pub project_url: String,
+    pub license_notice: String,
+}
+
+impl Default for DependencySnapshot {
+    fn default() -> Self {
+        Self {
+            phase: DependencyTaskPhase::Idle,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            progress_percent: None,
+            used_proxy: None,
+            available_release: None,
+            verified_package: None,
+            update_available: false,
+            latest_incompatible_version: None,
+            last_checked_at: None,
+            error: None,
+            project_url: PROXYBRIDGE_PROJECT_URL.into(),
+            license_notice: PROXYBRIDGE_LICENSE_NOTICE.into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxyBridgeInstallStatus {
@@ -125,6 +246,17 @@ pub struct ProxyBridgeInstallStatus {
     pub version: Option<String>,
     pub gui_running: bool,
     pub download_url: String,
+    pub status: DependencyHealthStatus,
+    pub compatible: bool,
+    pub min_compatible_version: String,
+    pub max_compatible_major: u64,
+    pub signature_valid: bool,
+    pub signature_team_id: Option<String>,
+    pub signature_authority: Option<String>,
+    pub signature_error: Option<String>,
+    pub extension_status: ExtensionAuthStatus,
+    pub extension_detail: Option<String>,
+    pub cli_phase: CliLifecyclePhase,
 }
 
 impl Default for ProxyBridgeInstallStatus {
@@ -135,6 +267,17 @@ impl Default for ProxyBridgeInstallStatus {
             version: None,
             gui_running: false,
             download_url: PROXYBRIDGE_DOWNLOAD_URL.into(),
+            status: DependencyHealthStatus::NotInstalled,
+            compatible: false,
+            min_compatible_version: PROXYBRIDGE_MIN_COMPATIBLE_VERSION.into(),
+            max_compatible_major: PROXYBRIDGE_MAX_COMPATIBLE_MAJOR,
+            signature_valid: false,
+            signature_team_id: None,
+            signature_authority: None,
+            signature_error: None,
+            extension_status: ExtensionAuthStatus::Unknown,
+            extension_detail: None,
+            cli_phase: CliLifecyclePhase::Stopped,
         }
     }
 }
@@ -151,6 +294,7 @@ pub struct RoutingOptions {
 pub struct Snapshot {
     pub running: bool,
     pub proxybridge: ProxyBridgeInstallStatus,
+    pub dependency: DependencySnapshot,
     pub tun_conflict: bool,
     pub system_proxy: bool,
     pub endpoint_ready: bool,
