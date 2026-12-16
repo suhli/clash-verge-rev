@@ -56,6 +56,12 @@ struct TrayMenuOptions<'a> {
     tun_mode_enabled: bool,
     is_lightweight_mode: bool,
     include_proxy_groups: bool,
+    #[cfg(all(windows, feature = "proxybridge-bundled"))]
+    application_proxy: bool,
+    #[cfg(all(windows, feature = "proxybridge-bundled"))]
+    global_osd: bool,
+    #[cfg(all(windows, feature = "proxybridge-bundled"))]
+    window_osd: bool,
 }
 
 #[derive(Clone)]
@@ -246,6 +252,8 @@ impl Tray {
 
         let clash = Config::clash().await;
         let profiles = Config::profiles().await;
+        #[cfg(all(windows, feature = "proxybridge-bundled"))]
+        let (application_proxy, global_osd, window_osd) = crate::application_proxy::tray_switches().await;
 
         let (tx, rx) = tokio::sync::oneshot::channel();
         let dispatch_handle = app_handle.clone();
@@ -263,6 +271,12 @@ impl Tray {
                             tun_mode_enabled: verge.enable_tun_mode.unwrap_or(false),
                             is_lightweight_mode: is_in_lightweight_mode(),
                             include_proxy_groups,
+                            #[cfg(all(windows, feature = "proxybridge-bundled"))]
+                            application_proxy,
+                            #[cfg(all(windows, feature = "proxybridge-bundled"))]
+                            global_osd,
+                            #[cfg(all(windows, feature = "proxybridge-bundled"))]
+                            window_osd,
                         },
                         &verge,
                         &profiles.latest_arc(),
@@ -634,9 +648,6 @@ fn build_tray_menu(
     let profile_menu_items: Vec<CheckMenuItem<Wry>> =
         create_profile_menu_item(app_handle, profiles_config.profiles_preview().unwrap_or_default())?;
 
-    #[cfg(all(windows, feature = "proxybridge-bundled"))]
-    let (application_proxy, global_osd, window_osd) = crate::application_proxy::tray_switches().await;
-
     let texts = MenuTexts::new();
     let profile_menu_items_refs: Vec<&dyn IsMenuItem<Wry>> = profile_menu_items
         .iter()
@@ -854,8 +865,8 @@ fn build_tray_menu(
                 app_handle,
                 "tray_application_proxy",
                 clash_verge_i18n::t!("tray.applicationProxy"),
-                !tun_mode_enabled || application_proxy,
-                application_proxy,
+                !options.tun_mode_enabled || options.application_proxy,
+                options.application_proxy,
                 None::<&str>,
             )?,
             CheckMenuItem::with_id(
@@ -863,7 +874,7 @@ fn build_tray_menu(
                 "tray_application_proxy_global_osd",
                 clash_verge_i18n::t!("tray.applicationProxyGlobalOsd"),
                 true,
-                global_osd,
+                options.global_osd,
                 None::<&str>,
             )?,
             CheckMenuItem::with_id(
@@ -871,7 +882,7 @@ fn build_tray_menu(
                 "tray_application_proxy_window_osd",
                 clash_verge_i18n::t!("tray.applicationProxyWindowOsd"),
                 true,
-                window_osd,
+                options.window_osd,
                 None::<&str>,
             )?,
         ]

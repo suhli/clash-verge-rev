@@ -38,6 +38,8 @@ pub async fn restart_app() {
     }
 
     utils::server::shutdown_embedded_server();
+    #[cfg(all(windows, feature = "proxybridge-bundled"))]
+    crate::application_proxy::shutdown().await;
     let app_handle = handle::Handle::app_handle();
     app_handle.restart();
 }

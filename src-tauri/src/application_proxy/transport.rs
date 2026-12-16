@@ -47,7 +47,7 @@ enum Reply {
     Error(String),
 }
 
-async fn read<T: DeserializeOwned>(pipe: &mut (impl AsyncRead + Unpin)) -> Result<T> {
+async fn read<T: DeserializeOwned>(pipe: &mut (impl AsyncRead + Unpin + Send)) -> Result<T> {
     let length = pipe.read_u32_le().await? as usize;
     ensure!(
         (1..=MAX_FRAME).contains(&length),
@@ -58,7 +58,7 @@ async fn read<T: DeserializeOwned>(pipe: &mut (impl AsyncRead + Unpin)) -> Resul
     Ok(serde_json::from_slice(&body)?)
 }
 
-async fn write(pipe: &mut (impl AsyncWrite + Unpin), frame: &impl Serialize) -> Result<()> {
+async fn write(pipe: &mut (impl AsyncWrite + Unpin + Send), frame: &(impl Serialize + Sync)) -> Result<()> {
     let body = serde_json::to_vec(frame)?;
     ensure!(body.len() <= MAX_FRAME, "Application proxy frame too large");
     pipe.write_u32_le(body.len() as u32).await?;

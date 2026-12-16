@@ -11,13 +11,13 @@ export const commands = {
   probeListener: (request: ListenerProbe) =>
     __TAURI_INVOKE<ListenerProbeOutcome>('probe_listener', { request }),
   getApplicationProxy: () =>
-    __TAURI_INVOKE<JsonValue | null>('get_application_proxy'),
-  saveApplicationProxy: (settings: JsonValue) =>
-    __TAURI_INVOKE<JsonValue>('save_application_proxy', { settings }),
+    __TAURI_INVOKE<Value | null>('get_application_proxy'),
+  saveApplicationProxy: (settings: Value) =>
+    __TAURI_INVOKE<Value>('save_application_proxy', { settings }),
   resetApplicationProxyTotals: () =>
-    __TAURI_INVOKE<JsonValue>('reset_application_proxy_totals'),
+    __TAURI_INVOKE<Value>('reset_application_proxy_totals'),
   listApplicationProxyProcesses: () =>
-    __TAURI_INVOKE<JsonValue>('list_application_proxy_processes'),
+    __TAURI_INVOKE<Value>('list_application_proxy_processes'),
   saveProxyPorts: (settings: ProxyPortSettings) =>
     __TAURI_INVOKE<SaveProxyPortsOutcome>('save_proxy_ports', { settings }),
   getSysProxy: () => __TAURI_INVOKE<SystemProxy>('get_sys_proxy'),
@@ -1132,6 +1132,14 @@ export type ValidationOutcome =
   | { status: 'busy' }
 
 export type ValidationSkipReason = 'exiting' | 'debounced'
+
+export type Value =
+  | null
+  | boolean
+  | number
+  | string
+  | Value[]
+  | { [key in string]: Value }
 
 export type VergeEventPayloads =
   | VergeEventPayloads_Serialize

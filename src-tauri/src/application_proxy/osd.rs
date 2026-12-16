@@ -716,19 +716,19 @@ impl D2dRenderer {
             radiusY: radius,
             ..Default::default()
         };
-        ellipse.point.X = cx;
-        ellipse.point.Y = cy;
+        ellipse.point.x = cx;
+        ellipse.point.y = cy;
         unsafe { self.dc_rt.FillEllipse(&ellipse, &self.brush) };
     }
 
     fn draw_line(&self, x0: f32, y0: f32, x1: f32, y1: f32, stroke: f32, color: D2D1_COLOR_F) {
         self.set_color(color);
         let mut p0 = D2D1_ELLIPSE::default().point;
-        p0.X = x0;
-        p0.Y = y0;
+        p0.x = x0;
+        p0.y = y0;
         let mut p1 = D2D1_ELLIPSE::default().point;
-        p1.X = x1;
-        p1.Y = y1;
+        p1.x = x1;
+        p1.y = y1;
         unsafe {
             self.dc_rt.DrawLine(p0, p1, &self.brush, stroke, None);
         }
@@ -757,8 +757,8 @@ impl D2dRenderer {
         };
         self.set_color(color);
         let mut origin = D2D1_ELLIPSE::default().point;
-        origin.X = x;
-        origin.Y = y;
+        origin.x = x;
+        origin.y = y;
         unsafe {
             self.dc_rt
                 .DrawTextLayout(origin, &layout, &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -909,14 +909,9 @@ impl Window {
                 self.hide();
                 return;
             }
-            let Some((x, y)) = compute_target_position_with(
-                target,
-                style.anchor,
-                style.offset_x,
-                style.offset_y,
-                width,
-                height,
-            ) else {
+            let Some((x, y)) =
+                compute_target_position_with(target, style.anchor, style.offset_x, style.offset_y, width, height)
+            else {
                 self.hide();
                 return;
             };
@@ -925,8 +920,7 @@ impl Window {
             clamp_to_work_area(style.global_x, style.global_y, width, height, false)
         };
 
-        let was_visible = self.visible
-            && (self.global || COMPANION.with(|cell| cell.borrow().visible));
+        let was_visible = self.visible && (self.global || COMPANION.with(|cell| cell.borrow().visible));
         let moved = self.last_pos != Some((x, y));
         if needs_redraw || !was_visible {
             if !self.surface.present(self.hwnd, x, y) {
@@ -1591,7 +1585,10 @@ const fn compute_anchor_coords(
         Anchor::OutsideBottomCenter => (frame.left + (frame_w - width) / 2 + off_x, frame.bottom + off_y),
         Anchor::OutsideBottomRight => (frame.right - width - off_x, frame.bottom + off_y),
         Anchor::TopLeft => (client_origin.x + off_x, client_origin.y + off_y),
-        Anchor::TopCenter => (client_origin.x + (client_w - width) / 2 + off_x, client_origin.y + off_y),
+        Anchor::TopCenter => (
+            client_origin.x + (client_w - width) / 2 + off_x,
+            client_origin.y + off_y,
+        ),
         Anchor::TopRight => (client_origin.x + client_w - width - off_x, client_origin.y + off_y),
         Anchor::BottomLeft => (client_origin.x + off_x, client_origin.y + client_h - height - off_y),
         Anchor::BottomCenter => (
@@ -2141,11 +2138,7 @@ fn match_foreground_app(
             aggregated.active = aggregated.active.saturating_add(s.active);
             aggregated.failures = aggregated.failures.saturating_add(s.failures);
             if let Some(delay) = s.connection_delay {
-                aggregated.connection_delay = Some(
-                    aggregated
-                        .connection_delay
-                        .map_or(delay, |old| old.min(delay)),
-                );
+                aggregated.connection_delay = Some(aggregated.connection_delay.map_or(delay, |old| old.min(delay)));
             }
         }
     }
@@ -2335,7 +2328,13 @@ fn run() {
             }
 
             if let Some((settings, snapshot)) = FRAME.lock().ok().and_then(|frame| frame.clone()) {
-                state.sync(&mut renderer, ctrl_hwnd, &settings, &snapshot, is_breathe && !is_ctrl_update);
+                state.sync(
+                    &mut renderer,
+                    ctrl_hwnd,
+                    &settings,
+                    &snapshot,
+                    is_breathe && !is_ctrl_update,
+                );
             }
         }
 
@@ -2357,6 +2356,7 @@ fn run() {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, reason = "tests assert by panicking")]
 mod tests {
     use super::*;
 

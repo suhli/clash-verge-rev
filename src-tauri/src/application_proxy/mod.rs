@@ -90,7 +90,7 @@ async fn save(stored: &Stored) -> Result<()> {
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    help::save_yaml_str(&path, &serde_json::to_string_pretty(stored)?).await
+    help::save_yaml_str(&path, &serde_json::to_string_pretty(stored)?, None).await
 }
 
 async fn tun_active() -> bool {
@@ -185,12 +185,9 @@ async fn socks_ready(endpoint: &Endpoint) -> Result<bool> {
 }
 
 fn rate(bytes: u64, elapsed: Duration) -> u64 {
-    let millis = elapsed.as_millis();
-    if millis == 0 {
-        0
-    } else {
-        u64::try_from(u128::from(bytes) * 1000 / millis).unwrap_or(u64::MAX)
-    }
+    (u128::from(bytes) * 1000)
+        .checked_div(elapsed.as_millis())
+        .map_or(0, |value| u64::try_from(value).unwrap_or(u64::MAX))
 }
 
 impl Controller {
@@ -244,8 +241,11 @@ impl Controller {
             stat.active = count.active;
             stat.failures = stat.failures.saturating_add(count.failed.saturating_sub(prev.failed));
             let established = count.established.saturating_sub(prev.established);
-            if established != 0 {
-                let mean = count.connect_ms.saturating_sub(prev.connect_ms) / established;
+            if let Some(mean) = count
+                .connect_ms
+                .saturating_sub(prev.connect_ms)
+                .checked_div(established)
+            {
                 stat.connection_delay = Some(stat.connection_delay.map_or(mean, |old| (old * 3 + mean) / 4));
             }
             self.dirty |= sent != 0 || received != 0;
@@ -447,14 +447,18 @@ fn validate(settings: &mut Settings, last_id: &mut u32) -> Result<()> {
 }
 
 pub async fn view() -> Result<Value> {
-    let mut state = STATE.lock().await;
-    let state = load(&mut state).await?;
-    let mut view = state.view();
-    for (&id, totals) in &state.stored.totals {
-        let stats = view.stats.rules.entry(id).or_default();
-        stats.upload_total = totals.sent;
-        stats.download_total = totals.received;
-    }
+    let view = {
+        let mut guard = STATE.lock().await;
+        let state = load(&mut guard).await?;
+        let mut view = state.view();
+        for (&id, totals) in &state.stored.totals {
+            let stats = view.stats.rules.entry(id).or_default();
+            stats.upload_total = totals.sent;
+            stats.download_total = totals.received;
+        }
+        drop(guard);
+        view
+    };
     Ok(serde_json::to_value(view)?)
 }
 
@@ -466,8 +470,8 @@ pub async fn save_settings(settings: Value) -> Result<Value> {
             !settings.enabled || !tun_active().await,
             "Turn off TUN before enabling application proxy"
         );
-        let mut state = STATE.lock().await;
-        let state = load(&mut state).await?;
+        let mut guard = STATE.lock().await;
+        let state = load(&mut guard).await?;
         let mut stored = state.stored.clone();
         validate(&mut settings, &mut stored.last_id)?;
         stored.settings = settings;
@@ -484,6 +488,7 @@ pub async fn save_settings(settings: Value) -> Result<Value> {
         }
         state.stored = stored;
         osd::publish(&state.stored.settings, &state.snapshot);
+        drop(guard);
     }
     start_monitor();
     let _ = crate::core::tray::Tray::global().update_menu().await;
@@ -505,36 +510,39 @@ pub(crate) enum TraySwitch {
 }
 
 pub(crate) async fn toggle_tray(switch: TraySwitch) -> Result<()> {
-    let _configuration = Config::lock_config_write().await;
-    let mut guard = STATE.lock().await;
-    let state = load(&mut guard).await?;
-    let mut stored = state.stored.clone();
-    match switch {
-        TraySwitch::Proxy => {
-            let enabled = !stored.settings.enabled;
-            ensure!(
-                !enabled || !tun_active().await,
-                "Turn off TUN before enabling application proxy"
-            );
-            stored.settings.enabled = enabled;
-            if state.helper.is_none() {
-                state.attempted = false;
+    {
+        let _configuration = Config::lock_config_write().await;
+        let mut guard = STATE.lock().await;
+        let state = load(&mut guard).await?;
+        let mut stored = state.stored.clone();
+        match switch {
+            TraySwitch::Proxy => {
+                let enabled = !stored.settings.enabled;
+                ensure!(
+                    !enabled || !tun_active().await,
+                    "Turn off TUN before enabling application proxy"
+                );
+                stored.settings.enabled = enabled;
+                if state.helper.is_none() {
+                    state.attempted = false;
+                }
             }
+            TraySwitch::GlobalOverlay => stored.settings.overlay.global = !stored.settings.overlay.global,
+            TraySwitch::WindowOverlay => stored.settings.overlay.windows = !stored.settings.overlay.windows,
         }
-        TraySwitch::GlobalOverlay => stored.settings.overlay.global = !stored.settings.overlay.global,
-        TraySwitch::WindowOverlay => stored.settings.overlay.windows = !stored.settings.overlay.windows,
+        save(&stored).await?;
+        state.stored = stored;
+        osd::publish(&state.stored.settings, &state.snapshot);
+        drop(guard);
     }
-    save(&stored).await?;
-    state.stored = stored;
-    osd::publish(&state.stored.settings, &state.snapshot);
     start_monitor();
     Ok(())
 }
 
 pub async fn reset_totals() -> Result<Value> {
     {
-        let mut state = STATE.lock().await;
-        let state = load(&mut state).await?;
+        let mut guard = STATE.lock().await;
+        let state = load(&mut guard).await?;
         let _ = state.sample().await;
         let mut stored = state.stored.clone();
         stored.totals.clear();
@@ -546,6 +554,7 @@ pub async fn reset_totals() -> Result<Value> {
             stat.session_upload = 0;
             stat.session_download = 0;
         }
+        drop(guard);
     }
     view().await
 }
@@ -608,6 +617,7 @@ pub fn start_monitor() {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, reason = "tests assert by panicking")]
 mod tests {
     use super::*;
     use model::{Protocol, Rule};

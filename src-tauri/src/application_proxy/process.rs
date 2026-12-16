@@ -40,7 +40,7 @@ pub fn image(pid: u32) -> Option<String> {
         return None;
     }
     let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-    let mut buffer = [0; 32768];
+    let mut buffer = vec![0u16; 32768];
     let mut length = buffer.len() as u32;
     if unsafe { QueryFullProcessImageNameW(handle.as_raw_handle(), 0, buffer.as_mut_ptr(), &mut length) } == 0 {
         return None;

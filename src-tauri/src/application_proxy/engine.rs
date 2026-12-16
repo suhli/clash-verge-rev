@@ -199,9 +199,7 @@ impl Engine {
             );
             ensure!(rule.pattern.len() < 24576, "Application match is too long");
             ensure!(
-                rule.target_hosts.len() < 65536
-                    && rule.target_ports.len() < 65536
-                    && rule.target_domains.len() < 65536,
+                rule.target_hosts.len() < 65536 && rule.target_ports.len() < 65536 && rule.target_domains.len() < 65536,
                 "Application rule filter is too long"
             );
             strings.push((
