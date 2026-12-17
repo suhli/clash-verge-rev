@@ -67,6 +67,8 @@ struct CliProxyRule {
     protocol: &'static str,
     action: String,
     enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    include_localhost: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -376,6 +378,7 @@ pub fn build_plan(
         protocol: "BOTH",
         action: "DIRECT".into(),
         enabled: true,
+        include_localhost: None,
     });
     if !bypass_ports.is_empty() {
         let ports_csv = bypass_ports.iter().map(u16::to_string).collect::<Vec<_>>().join(",");
@@ -386,6 +389,8 @@ pub fn build_plan(
             protocol: "BOTH",
             action: "DIRECT".into(),
             enabled: true,
+            // ProxyBridge 4.3.0+ skips loopback targets unless a rule opts in; 4.1.x ignores unknown keys.
+            include_localhost: Some(true),
         });
     }
 
@@ -416,6 +421,7 @@ pub fn build_plan(
             protocol: rule.protocol.as_proxybridge(),
             action,
             enabled: true,
+            include_localhost: None,
         });
     }
 
@@ -502,6 +508,143 @@ rules:
         let json: serde_json::Value = serde_json::from_str(&plan.profile_json).expect("valid json");
         assert_eq!(json["proxyConfigs"].as_array().expect("configs").len(), 1);
         assert_eq!(json["proxyConfigs"][0]["port"], 7897);
+        let rules = json["proxyRules"].as_array().expect("rules");
+        assert_eq!(rules.len(), 3);
+        assert!(rules[0].get("includeLocalhost").is_none());
+        assert_eq!(rules[1]["targetHosts"], "127.0.0.1;::1;localhost");
+        assert_eq!(rules[1]["targetPorts"], "7897");
+        assert_eq!(rules[1]["action"], "DIRECT");
+        assert_eq!(rules[1]["includeLocalhost"], true);
+        assert!(rules[2].get("includeLocalhost").is_none());
+    }
+
+    #[test]
+    fn profile_json_sets_include_localhost_only_on_mihomo_loopback_direct_rule() {
+        let settings = Settings {
+            enabled: true,
+            send_domain_to_proxy: true,
+            rule_sets: Vec::new(),
+            rules: vec![
+                Rule {
+                    id: 1,
+                    name: "Local Dev Direct".into(),
+                    pattern: "com.example.dev".into(),
+                    target_hosts: "127.0.0.1;localhost".into(),
+                    target_ports: "3000-3010,8080".into(),
+                    protocol: Protocol::Tcp,
+                    action: Action::Direct,
+                    route_mode: RouteMode::Default,
+                    route_target: String::new(),
+                    enabled: true,
+                },
+                Rule {
+                    id: 2,
+                    name: "Chrome".into(),
+                    pattern: "com.google.Chrome".into(),
+                    target_hosts: "*".into(),
+                    target_ports: "80,443,8000-8080".into(),
+                    protocol: Protocol::Both,
+                    action: Action::Proxy,
+                    route_mode: RouteMode::Default,
+                    route_target: String::new(),
+                    enabled: true,
+                },
+                Rule {
+                    id: 3,
+                    name: "Pinned App".into(),
+                    pattern: "com.example.pinned".into(),
+                    target_hosts: "*".into(),
+                    target_ports: "*".into(),
+                    protocol: Protocol::Both,
+                    action: Action::Proxy,
+                    route_mode: RouteMode::GlobalNode,
+                    route_target: "Japan-01".into(),
+                    enabled: true,
+                },
+                Rule {
+                    id: 4,
+                    name: "Blocked App".into(),
+                    pattern: "com.example.blocked".into(),
+                    target_hosts: "*".into(),
+                    target_ports: "443".into(),
+                    protocol: Protocol::Udp,
+                    action: Action::Block,
+                    route_mode: RouteMode::Default,
+                    route_target: String::new(),
+                    enabled: true,
+                },
+            ],
+        };
+
+        let routes = collect_required_routes(&settings);
+        let mut ports = BTreeMap::new();
+        for (idx, route) in routes.into_iter().enumerate() {
+            ports.insert(route, 42000 + idx as u16);
+        }
+
+        let main = MainEndpoint {
+            port: 7897,
+            user: String::new(),
+            password: String::new(),
+            bypass_ports: vec![7890, 7897],
+        };
+
+        let plan =
+            build_plan(&settings, Some(&sample_runtime_config()), Some(&main), &ports).expect("plan should build");
+        let profile: serde_json::Value = serde_json::from_str(&plan.profile_json).expect("valid json");
+        let rules = profile["proxyRules"].as_array().expect("rules");
+        let expected = vec![
+            serde_json::json!({
+                "processNames": super::SELF_EXCLUSION_PROCESSES,
+                "targetHosts": "*",
+                "targetPorts": "*",
+                "protocol": "BOTH",
+                "action": "DIRECT",
+                "enabled": true,
+            }),
+            serde_json::json!({
+                "processNames": "*",
+                "targetHosts": "127.0.0.1;::1;localhost",
+                "targetPorts": "7890,7897,42000",
+                "protocol": "BOTH",
+                "action": "DIRECT",
+                "enabled": true,
+                "includeLocalhost": true,
+            }),
+            serde_json::json!({
+                "processNames": "com.example.dev",
+                "targetHosts": "127.0.0.1;localhost",
+                "targetPorts": "3000-3010,8080",
+                "protocol": "TCP",
+                "action": "DIRECT",
+                "enabled": true,
+            }),
+            serde_json::json!({
+                "processNames": "com.google.Chrome",
+                "targetHosts": "*",
+                "targetPorts": "80,443,8000-8080",
+                "protocol": "BOTH",
+                "action": "cv-main-default",
+                "enabled": true,
+            }),
+            serde_json::json!({
+                "processNames": "com.example.pinned",
+                "targetHosts": "*",
+                "targetPorts": "*",
+                "protocol": "BOTH",
+                "action": "cv-route-0",
+                "enabled": true,
+            }),
+            serde_json::json!({
+                "processNames": "com.example.blocked",
+                "targetHosts": "*",
+                "targetPorts": "443",
+                "protocol": "UDP",
+                "action": "BLOCK",
+                "enabled": true,
+            }),
+        ];
+        assert_eq!(rules, &expected);
     }
 
     #[test]

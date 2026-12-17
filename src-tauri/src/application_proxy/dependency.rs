@@ -1500,13 +1500,13 @@ mod tests {
                 html_url: "https://github.com/InterceptSuite/ProxyBridge/releases/tag/v4.4.0_Windows".into(),
                 draft: false,
                 prerelease: false,
-                published_at: None,
+                published_at: Some("2026-12-05T07:40:28Z".into()),
                 body: None,
                 assets: vec![GitHubAsset {
                     name: "ProxyBridge-Setup-4.4.0.exe".into(),
                     browser_download_url: "https://github.com/InterceptSuite/ProxyBridge/releases/download/v4.4.0_Windows/ProxyBridge-Setup-4.4.0.exe".into(),
                     size: Some(822_000),
-                    digest: None,
+                    digest: Some("sha256:9215b580de4e98e8d28c88273137aa642cda05a23eab5ff9fa7c3cf500d24a5a".into()),
                 }],
             },
             GitHubRelease {
@@ -1521,6 +1521,20 @@ mod tests {
                     browser_download_url: "https://github.com/InterceptSuite/ProxyBridge/releases/download/v4.3.0_Macos/ProxyBridge-v4.3.0-Universal-Installer.pkg".into(),
                     size: Some(3_001_263),
                     digest: Some("sha256:acc5c06c8a06ebe8d7ef99d3472bc0dbc2e15e7651c7a1191de81af668e457d2".into()),
+                }],
+            },
+            GitHubRelease {
+                tag_name: "v4.2.0_Macos".into(),
+                html_url: "https://github.com/InterceptSuite/ProxyBridge/releases/tag/v4.2.0_Macos".into(),
+                draft: false,
+                prerelease: false,
+                published_at: Some("2026-12-04T17:40:25Z".into()),
+                body: None,
+                assets: vec![GitHubAsset {
+                    name: "ProxyBridge-v4.2.0-Universal-Installer.pkg".into(),
+                    browser_download_url: "https://github.com/InterceptSuite/ProxyBridge/releases/download/v4.2.0_Macos/ProxyBridge-v4.2.0-Universal-Installer.pkg".into(),
+                    size: Some(2_916_812),
+                    digest: Some("sha256:969a6b0b6baf957a977c9e7226f7a1136555597604727d63ca3a9949e831b11c".into()),
                 }],
             },
             GitHubRelease {
@@ -1539,14 +1553,23 @@ mod tests {
             },
         ];
 
-        let selected = select_compatible_release(&releases, "aarch64", None);
-        let compatible = selected.compatible.expect("should select v4.3.0");
-        assert_eq!(compatible.version, "4.3.0");
-        assert_eq!(
-            compatible.sha256.as_deref(),
-            Some("acc5c06c8a06ebe8d7ef99d3472bc0dbc2e15e7651c7a1191de81af668e457d2")
-        );
-        assert_eq!(selected.latest_incompatible_version.as_deref(), Some("5.0.0"));
+        for arch in ["aarch64", "arm64", "x86_64", "x64"] {
+            let selected = select_compatible_release(&releases, arch, None);
+            let compatible = selected.compatible.expect("should select v4.3.0_Macos");
+            assert_eq!(compatible.version, "4.3.0");
+            assert_eq!(compatible.tag, "v4.3.0_Macos");
+            assert_eq!(compatible.asset_name, "ProxyBridge-v4.3.0-Universal-Installer.pkg");
+            assert_eq!(compatible.size_bytes, Some(3_001_263));
+            assert_eq!(
+                compatible.sha256.as_deref(),
+                Some("acc5c06c8a06ebe8d7ef99d3472bc0dbc2e15e7651c7a1191de81af668e457d2")
+            );
+            assert_eq!(selected.latest_incompatible_version.as_deref(), Some("5.0.0"));
+
+            // Requesting the Windows-only 4.4.0 version must not select v4.4.0_Windows.
+            let windows_only = select_compatible_release(&releases, arch, Some("4.4.0"));
+            assert!(windows_only.compatible.is_none());
+        }
     }
 
     #[test]
