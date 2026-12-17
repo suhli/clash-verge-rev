@@ -19,11 +19,7 @@ use windows_sys::Win32::{
 const CORE_STATE_STOPPED: i32 = 0;
 const CORE_STATE_STOP_FAILED: i32 = 4;
 
-const RECOVERY_BACKOFFS: [Duration; 3] = [
-    Duration::from_secs(2),
-    Duration::from_secs(5),
-    Duration::from_secs(15),
-];
+const RECOVERY_BACKOFFS: [Duration; 3] = [Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(15)];
 const RECOVERY_HEALTHY_RESET: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -157,8 +153,9 @@ impl Api {
                 unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(function) }
             }};
         }
-        let get_engine_state = optional_export(module, c"ProxyBridge_GetEngineState")
-            .map(|function| unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, Lifecycle>(function) });
+        let get_engine_state = optional_export(module, c"ProxyBridge_GetEngineState").map(|function| unsafe {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, Lifecycle>(function)
+        });
 
         Ok(Self {
             start: get!(c"ProxyBridge_Start", Lifecycle),
@@ -231,8 +228,17 @@ impl CoreOps for LiveCore {
     fn edit_proxy(&self, id: u32, endpoint: &Endpoint, user: &CStr, password: &CStr) -> Result<bool> {
         let host = c"127.0.0.1".as_ptr();
         let send_domain = i32::from(endpoint.send_domain_to_proxy);
-        Ok(unsafe { (api()?.edit_proxy)(id, 1, host, endpoint.port, user.as_ptr(), password.as_ptr(), send_domain) }
-            != 0)
+        Ok(unsafe {
+            (api()?.edit_proxy)(
+                id,
+                1,
+                host,
+                endpoint.port,
+                user.as_ptr(),
+                password.as_ptr(),
+                send_domain,
+            )
+        } != 0)
     }
 
     fn set_local_bypass_ports(&self, ports: &[u16]) -> Result<()> {
@@ -378,10 +384,7 @@ impl<C: CoreOps> EngineCore<C> {
 
         self.core.set_local_bypass_ports(&plan.bypass_ports)?;
 
-        ensure!(
-            self.core.replace_rules(&wire)?,
-            "Core rejected the application rules"
-        );
+        ensure!(self.core.replace_rules(&wire)?, "Core rejected the application rules");
         self.ids = plan.rules.iter().map(|rule| rule.id).collect();
         self.start_at(now)
     }
@@ -398,9 +401,7 @@ impl<C: CoreOps> EngineCore<C> {
                 {
                     self.state = EngineState::StopFailed;
                     self.running_since = None;
-                    bail!(
-                        "ProxyBridge core is not stopped (state={core_state}); retry stop before starting again"
-                    );
+                    bail!("ProxyBridge core is not stopped (state={core_state}); retry stop before starting again");
                 }
                 match self.core.start() {
                     Ok(()) => {
