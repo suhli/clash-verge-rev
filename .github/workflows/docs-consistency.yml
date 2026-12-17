@@ -17,7 +17,6 @@ on:
       - .github/skills/agentic-workflows/SKILL.md
       - .github/PULL_REQUEST_TEMPLATE.md
       - .github/workflows/pr-ai-slop-review.md
-      - .github/workflows/pr-verify-fix.md
       - .github/workflows/shared/pr-review-context.md
       - .github/workflows/docs-consistency.yml
   push:
@@ -35,7 +34,6 @@ on:
       - .github/skills/agentic-workflows/SKILL.md
       - .github/PULL_REQUEST_TEMPLATE.md
       - .github/workflows/pr-ai-slop-review.md
-      - .github/workflows/pr-verify-fix.md
       - .github/workflows/shared/pr-review-context.md
       - .github/workflows/docs-consistency.yml
   workflow_dispatch:
@@ -87,7 +85,7 @@ jobs:
               "AGENTS.md", "CONTRIBUTING.md", "REVIEW.md", "CLAUDE.md", "GEMINI.md",
               "src/AGENTS.md", "src-tauri/AGENTS.md", ".github/AGENTS.md", ".github/ISSUE_GUIDELINES.md",
               ".github/PULL_REQUEST_TEMPLATE.md", ".github/workflows/pr-ai-slop-review.md",
-              ".github/workflows/pr-verify-fix.md", ".github/skills/agentic-workflows/SKILL.md",
+              ".github/skills/agentic-workflows/SKILL.md",
           ]
           errors = []
           for source in map(Path, sources):
