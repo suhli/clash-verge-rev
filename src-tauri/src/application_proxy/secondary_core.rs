@@ -1,11 +1,8 @@
 use super::planner::RouteKey;
-use crate::{
-    config::Config,
-    core::{handle::Handle, runtime_bundle::GEO_ASSETS},
-    utils::dirs,
-};
+use crate::{config::Config, core::handle::Handle, utils::dirs};
 use anyhow::{Context as _, Result, bail};
 use clash_verge_logging::{Type, logging};
+use clash_verge_runtime_bundle::GEO_ASSETS;
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},

@@ -95,7 +95,7 @@ mod runtime {
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        help::save_yaml_str(&path, &serde_json::to_string_pretty(stored)?).await
+        help::save_yaml_str(&path, &serde_json::to_string_pretty(stored)?, None).await
     }
 
     async fn tun_active() -> bool {

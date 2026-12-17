@@ -1156,7 +1156,7 @@ mod macos_runtime {
     fn build_static_webpki_tls_config() -> Result<rustls::ClientConfig> {
         let root_store = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let mut config =
-            rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
                 .with_safe_default_protocol_versions()?
                 .with_root_certificates(root_store)
                 .with_no_client_auth();

@@ -1,0 +1,221 @@
+{
+  "components": {
+    "navigation": {
+      "tabs": {
+        "home": "Trang chủ",
+        "proxies": "Proxy",
+        "profiles": "Cấu hình",
+        "connections": "Kết nối",
+        "rules": "Quy tắc",
+        "logs": "Nhật ký",
+        "unlock": "Kiểm tra",
+        "settings": "Cài đặt"
+      },
+      "menu": {
+        "reorderMode": "Chế độ sắp xếp menu",
+        "restoreDefaultOrder": "Khôi phục thứ tự mặc định",
+        "unlock": "Mở khoá thứ tự menu",
+        "lock": "Khoá thứ tự menu",
+        "collapseNavBar": "Thu gọn thanh điều hướng",
+        "expandNavBar": "Mở rộng thanh điều hướng"
+      }
+    },
+    "serviceMigration": {
+      "locationRefusedMessage": "Dịch vụ không thể khởi chạy core vì đường dẫn cài đặt hoặc quyền của thư mục không vượt qua bước kiểm tra an toàn. Hãy cài lại dịch vụ để khôi phục tệp và quyền, sau đó thử lại. Windows có thể sẽ hỏi quyền quản trị viên.",
+      "notAutoStartedMessage": "Kiểu khởi động của dịch vụ Clash Verge đã bị đổi sang Thủ công hoặc Đã tắt (thường do các công cụ tối ưu hệ thống), nên dịch vụ không còn khởi động cùng Windows; phiên này đang dùng Sidecar. Hãy cài lại dịch vụ để khôi phục khởi động tự động. Windows có thể sẽ hỏi quyền quản trị viên.",
+      "title": "Cần cập nhật dịch vụ",
+      "message": "Phiên bản dịch vụ Clash Verge không khớp với phiên bản mà ứng dụng này yêu cầu. Chọn Cài lại dịch vụ để gỡ dịch vụ hiện tại và cài đúng phiên bản, hoặc tiếp tục dùng Sidecar cho phiên này.",
+      "checkingMessage": "Đang kiểm tra trạng thái dịch vụ hệ thống và chế độ chạy hiện tại. Vui lòng chờ…",
+      "unavailableMessage": "Dịch vụ Clash Verge cần thiết hiện không khả dụng. Hãy cài đặt hoặc sửa chữa dịch vụ, hoặc tiếp tục dùng Sidecar cho phiên này.",
+      "reinstall": "Cài lại dịch vụ",
+      "repair": "Sửa chữa dịch vụ",
+      "continueSidecar": "Tiếp tục với Sidecar",
+      "success": "Đã cập nhật dịch vụ Clash Verge thành công",
+      "errors": {
+        "actionFailed": "Thao tác với dịch vụ thất bại",
+        "stateRefreshFailed": "Không làm mới được trạng thái dịch vụ",
+        "restartFailed": "Không khởi động lại được core",
+        "revalidationFailed": "Không làm mới được trạng thái chạy",
+        "sidecarFailed": "Không thể tiếp tục với Sidecar"
+      }
+    },
+    "sysproxyPrivilege": {
+      "title": "Không thể đặt proxy hệ thống",
+      "message": "macOS đã từ chối thay đổi do thiếu quyền. Cài dịch vụ Clash Verge sẽ cho phép dịch vụ thay đổi proxy với quyền quản trị viên, và thông báo này sẽ không xuất hiện lại.",
+      "serviceReadyMessage": "Dịch vụ Clash Verge đã sẵn sàng, nhưng core vẫn đang chạy dưới dạng sidecar nên việc đặt proxy hệ thống bị từ chối. Chuyển sang chế độ dịch vụ sẽ khắc phục — không cần cài lại.",
+      "alternative": "Hoặc bạn có thể tắt “yêu cầu mật khẩu quản trị viên để thay đổi cài đặt toàn hệ thống” trong Cài đặt hệ thống → Quyền riêng tư & Bảo mật → Nâng cao.",
+      "later": "Để sau",
+      "installing": "Đang cài dịch vụ hệ thống. Quá trình này có thể yêu cầu mật khẩu quản trị viên.",
+      "restarting": "Đã cài dịch vụ. Đang khởi động lại core thông qua dịch vụ…",
+      "applying": "Đang áp dụng thay đổi proxy hệ thống của bạn…",
+      "tunTitle": "Chế độ TUN cần dịch vụ hệ thống",
+      "tunMessage": "Chế độ TUN cần dịch vụ hệ thống Clash Verge để tiếp nhận toàn bộ lưu lượng mạng. Sau khi cài xong, chế độ TUN sẽ được bật giúp bạn."
+    }
+  },
+  "feedback": {
+    "errors": {
+      "restartCoreStopFailed": "Không thể dừng core một cách an toàn nên đã huỷ việc khởi động lại",
+      "quitCoreStopFailed": "Không thể dừng core một cách an toàn nên đã huỷ việc thoát"
+    }
+  },
+  "applicationProxy": {
+    "title": "Proxy ứng dụng",
+    "refresh": "Làm mới trạng thái",
+    "unavailable": "Proxy ứng dụng chỉ khả dụng trong bản dựng macOS ProxyBridge.",
+    "install": {
+      "missingTitle": "Cài đặt ProxyBridge cho macOS",
+      "missingDescription": "Proxy ứng dụng sử dụng công cụ ProxyBridge chính thức đã được Apple công chứng trong /Applications. Tải xuống và cài đặt gói chính thức đã xác minh trực tiếp từ GitHub Releases, sau đó hoàn tất phê duyệt Network Extension một lần của macOS.",
+      "downloadButton": "Tải xuống & Cài đặt",
+      "githubButton": "GitHub ProxyBridge",
+      "recheck": "Kiểm tra lại",
+      "copyBrew": "Sao chép lệnh Homebrew",
+      "copiedBrew": "Đã sao chép lệnh Homebrew vào bảng nhớ tạm",
+      "guiRunningTitle": "ProxyBridge GUI đang chạy",
+      "guiRunningDescription": "Hãy thoát ProxyBridge.app từ thanh menu để Clash Verge có thể điều khiển tiện ích hệ thống qua CLI.",
+      "incompatibleTitle": "Phiên bản ProxyBridge không tương thích",
+      "incompatibleDescription": "Phiên bản đã cài {{installed}} không được hỗ trợ. Clash Verge yêu cầu phiên bản {{min}} – {{max}}.x.",
+      "downloadCompatibleButton": "Tải phiên bản tương thích",
+      "invalidSignatureTitle": "Xác minh chữ ký ProxyBridge thất bại",
+      "invalidSignatureDescription": "Ứng dụng trong /Applications không vượt qua xác minh Apple Developer ID chính thức (Nhóm {{team}}) và sẽ không được thực thi.",
+      "reinstallButton": "Cài lại phiên bản chính thức",
+      "manualFallback": "Hoặc cài đặt thủ công qua GitHub Releases / Homebrew:"
+    },
+    "warnings": {
+      "tunConflict": "Hãy tắt chế độ TUN trước khi bật Proxy ứng dụng.",
+      "systemProxyActive": "Proxy hệ thống đang bật. Các ứng dụng tuân theo Proxy hệ thống có thể kết nối trực tiếp tới cổng proxy chính thay vì tuyến riêng của ứng dụng."
+    },
+    "control": {
+      "enableTitle": "Bật Proxy ứng dụng",
+      "enableDescription": "Định tuyến các ứng dụng macOS cụ thể qua proxy mặc định, chế độ Quy tắc tách biệt, nút/nhóm toàn cầu cố định hoặc bộ quy tắc tuỳ chỉnh.",
+      "sendDomainTitle": "Gửi tên miền tới proxy (DNS từ xa)",
+      "sendDomainDescription": "Cho phép Mihomo phân giải tên miền khi ProxyBridge bắt được tên miền, cần thiết cho các quy tắc theo tên miền."
+    },
+    "status": {
+      "running": "Đang chạy",
+      "stopped": "Đã dừng",
+      "secondaryCore": "Core phụ ({{count}} cổng nghe)",
+      "waitingApproval": "Đang chờ phê duyệt",
+      "starting": "Đang khởi động…"
+    },
+    "actions": {
+      "proxy": "Proxy",
+      "direct": "Trực tiếp",
+      "block": "Chặn"
+    },
+    "routeModes": {
+      "default": "Proxy mặc định",
+      "defaultDesc": "Proxy mặc định — Tuân theo cài đặt & chế độ proxy chính",
+      "rule": "Chế độ quy tắc",
+      "ruleDesc": "Chế độ quy tắc — Định tuyến quy tắc tách biệt (không bị ảnh hưởng bởi chế độ chính)",
+      "globalNode": "Nút toàn cầu",
+      "globalNodeDesc": "Nút / Nhóm toàn cầu — Ghim ứng dụng vào một nút hoặc nhóm cụ thể",
+      "ruleSet": "Bộ quy tắc",
+      "ruleSetDesc": "Bộ quy tắc tuỳ chỉnh — Định tuyến ứng dụng bằng danh sách quy tắc riêng"
+    },
+    "rules": {
+      "title": "Quy tắc ứng dụng",
+      "subtitle": "Được đánh giá từ trên xuống dưới. Quy tắc UDP trên macOS chỉ khớp theo Bundle ID.",
+      "pickInstalled": "Chọn ứng dụng đã cài",
+      "addRule": "Thêm quy tắc",
+      "editRule": "Sửa quy tắc",
+      "empty": "Chưa có quy tắc ứng dụng nào. Hãy chọn một ứng dụng đã cài hoặc thêm quy tắc.",
+      "searchApps": "Tìm ứng dụng theo tên hoặc Bundle ID…",
+      "loadingApps": "Đang quét các ứng dụng đã cài đặt…",
+      "noAppsFound": "Không tìm thấy ứng dụng phù hợp."
+    },
+    "fields": {
+      "name": "Tên hiển thị",
+      "pattern": "Bundle ID / Mẫu tiến trình",
+      "patternHint": "ví dụ: com.google.Chrome, curl hoặc *slack* (phân tách bằng ;)",
+      "action": "Hành động",
+      "protocol": "Giao thức",
+      "routeMode": "Chế độ định tuyến Proxy",
+      "proxyTarget": "Nút đích hoặc Nhóm Proxy",
+      "proxyTargetHint": "Chọn từ cấu hình hiện tại hoặc nhập tên nút từ provider",
+      "ruleSetTarget": "Bộ quy tắc tuỳ chỉnh",
+      "targetHosts": "Máy chủ / Tên miền đích (TCP)",
+      "targetHostsHint": "* cho tất cả, hoặc các IP/tên miền phân tách bằng ;",
+      "targetPorts": "Cổng đích (TCP)",
+      "targetPortsHint": "* cho tất cả, hoặc cổng/dải cổng phân tách bằng dấu phẩy (80,443)"
+    },
+    "ruleSets": {
+      "title": "Bộ quy tắc tuỳ chỉnh",
+      "subtitle": "Định nghĩa các danh sách quy tắc Mihomo độc lập để gán cho từng ứng dụng cụ thể.",
+      "add": "Thêm bộ quy tắc",
+      "edit": "Sửa bộ quy tắc",
+      "count": "{{count}} quy tắc",
+      "empty": "Chưa có bộ quy tắc tuỳ chỉnh nào. Tạo một bộ để định tuyến ứng dụng bằng danh sách quy tắc riêng.",
+      "nameLabel": "Tên bộ quy tắc",
+      "nameRequired": "Vui lòng nhập tên bộ quy tắc.",
+      "rulesLabel": "Quy tắc Mihomo (mỗi dòng một quy tắc)",
+      "rulesHint": "Cú pháp quy tắc Mihomo chuẩn, ví dụ: DOMAIN-SUFFIX,openai.com,Proxy",
+      "inUseError": "Bộ quy tắc này vẫn đang được tham chiếu bởi một hoặc nhiều quy tắc ứng dụng."
+    },
+    "logs": {
+      "title": "Nhật ký ProxyBridge CLI",
+      "empty": "Chưa có nhật ký."
+    },
+    "dialog": {
+      "cancel": "Huỷ",
+      "save": "Lưu"
+    },
+    "dependency": {
+      "sectionTitle": "Công cụ & Cập nhật",
+      "checkUpdates": "Kiểm tra cập nhật",
+      "updateTo": "Cập nhật lên v{{version}}",
+      "updateAvailableTitle": "Có bản cập nhật ProxyBridge tương thích (v{{version}})",
+      "updateAvailableDescription": "Phiên bản hiện tại: v{{current}}. Việc cập nhật sẽ tạm dừng Proxy ứng dụng trong khi cài đặt và tự động khôi phục quy tắc sau đó.",
+      "upToDate": "ProxyBridge đã là phiên bản mới nhất",
+      "checking": "Đang kiểm tra các bản phát hành GitHub…",
+      "downloading": "Đang tải xuống ProxyBridge v{{version}}…",
+      "verifying": "Đang xác minh chữ ký chính thức, Team ID và công chứng Apple…",
+      "installing": "Đang cài đặt ProxyBridge… Hãy phê duyệt lời nhắc quản trị viên macOS nếu xuất hiện.",
+      "failed": "Thao tác thành phần phụ thuộc thất bại",
+      "cancelled": "Đã huỷ tải xuống hoặc cài đặt.",
+      "retry": "Thử lại",
+      "cancel": "Huỷ",
+      "viaProxy": "Qua Proxy",
+      "direct": "Trực tiếp",
+      "installedVersion": "Phiên bản đã cài",
+      "compatibleRange": "Phạm vi tương thích",
+      "availableVersion": "Bản tương thích mới nhất",
+      "signatureLabel": "Chữ ký chính thức",
+      "signatureVerified": "Đã xác minh (Nhóm {{team}})",
+      "signatureInvalid": "Không hợp lệ",
+      "extensionLabel": "Network Extension",
+      "incompatibleSkipped": "Đã bỏ qua bản v{{version}} mới hơn vì nằm ngoài phạm vi tương thích đã xác minh.",
+      "notInstalledShort": "Chưa cài đặt",
+      "readyShort": "Sẵn sàng",
+      "confirmTitle": "Cài đặt gói ProxyBridge chính thức",
+      "confirmDescription": "Gói cài đặt macOS chính thức này đã được tải trực tiếp từ GitHub Releases và xác minh bằng Apple Developer ID cùng công chứng Apple. macOS sẽ yêu cầu quyền quản trị viên để cài đặt ProxyBridge.app vào /Applications.",
+      "confirmVersion": "Phiên bản",
+      "confirmAsset": "Gói cài đặt",
+      "confirmSigner": "Người ký đã xác minh",
+      "confirmNotarized": "Đã công chứng Apple",
+      "confirmSha256": "SHA-256",
+      "confirmInstallButton": "Cài đặt ngay",
+      "installSuccess": "Đã cài đặt ProxyBridge thành công",
+      "attribution": "Thành phần phụ thuộc ngoài: ProxyBridge ({{license}})",
+      "firstEnablePromptTitle": "Cài đặt ProxyBridge để bật Proxy ứng dụng",
+      "firstEnablePromptDescription": "ProxyBridge chưa được cài đặt. Tải xuống và cài đặt gói macOS chính thức có chữ ký ngay? Proxy ứng dụng sẽ tự động được bật sau khi thiết lập xong.",
+      "firstEnableConfirm": "Tải xuống & Bật"
+    },
+    "extension": {
+      "needsApprovalTitle": "Cần phê duyệt Network Extension",
+      "needsApprovalDescription": "macOS yêu cầu phê duyệt một lần cho ProxyBridge System Extension và cấu hình Transparent Proxy. Nhấp Phê duyệt bên dưới, sau đó cho phép trong Cài đặt hệ thống → Cài đặt chung → Mục đăng nhập & Tiện ích mở rộng → Network Extension (hoặc Quyền riêng tư & Bảo mật).",
+      "waitingApprovalTitle": "Đang chờ phê duyệt System Extension…",
+      "waitingApprovalDescription": "Mở Cài đặt hệ thống → Cài đặt chung → Mục đăng nhập & Tiện ích mở rộng → Network Extension (hoặc Quyền riêng tư & Bảo mật) và cho phép ProxyBridge. Proxy ứng dụng sẽ tự động tiếp tục sau khi được phê duyệt.",
+      "waitingNetworkTitle": "Cho phép cấu hình mạng macOS…",
+      "waitingNetworkDescription": "Nhấp Cho phép trên hộp thoại quyền Transparent Proxy của macOS để hoàn tất kích hoạt Proxy ứng dụng.",
+      "needsRebootTitle": "Cần khởi động lại để hoàn tất kích hoạt tiện ích mở rộng",
+      "needsRebootDescription": "macOS đã lên lịch hoàn tất cập nhật ProxyBridge System Extension sau khi khởi động lại. Hãy khởi động lại máy Mac và bật lại Proxy ứng dụng.",
+      "authorizeButton": "Phê duyệt Network Extension",
+      "openSettingsButton": "Mở Cài đặt hệ thống",
+      "statusAuthorized": "Đã phê duyệt",
+      "statusWaiting": "Đang chờ phê duyệt",
+      "statusNotApproved": "Chưa phê duyệt",
+      "statusNeedsReboot": "Cần khởi động lại",
+      "statusUnknown": "Không rõ"
+    }
+  }
+}
