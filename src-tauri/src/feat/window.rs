@@ -263,13 +263,11 @@ async fn clean_session_ending_best_effort() -> CleanupResult {
         "Starting bounded session-ending best-effort cleanup"
     );
 
-    let result = run_session_ending_cleanup_transition(
+    let core_cleanup = run_session_ending_cleanup_transition(
         || async {
-                    let _ = handle::Handle::mihomo().clear_all_ws_connections();
-                    match CoreManager::global().stop_core().await {
-                Ok(()) => {
-                                    true
-                }
+            let _ = handle::Handle::mihomo().clear_all_ws_connections();
+            match CoreManager::global().stop_core().await {
+                Ok(()) => true,
                 Err(error) => {
                     logging!(
                         warn,
@@ -290,8 +288,12 @@ async fn clean_session_ending_best_effort() -> CleanupResult {
             );
         },
         restore_dns_after_core_stop,
-    )
-    .await;
+    );
+
+    #[cfg(all(windows, feature = "proxybridge-bundled"))]
+    let (result, ()) = tokio::join!(core_cleanup, crate::application_proxy::shutdown_for_session_ending());
+    #[cfg(not(all(windows, feature = "proxybridge-bundled")))]
+    let result = core_cleanup.await;
 
     logging!(
         info,

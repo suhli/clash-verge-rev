@@ -34,6 +34,8 @@ pub async fn restart_app() {
     let cleanup_result = run_exit_cleanup_flow(NoticeStatus::AppRestartCoreStopFailed).await;
 
     if !cleanup_result.core_stopped {
+        #[cfg(all(windows, feature = "proxybridge-bundled"))]
+        crate::application_proxy::start_monitor();
         return;
     }
 

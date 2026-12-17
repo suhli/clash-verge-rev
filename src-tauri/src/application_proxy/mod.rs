@@ -10,35 +10,153 @@ use crate::{
     utils::{dirs, help},
 };
 use anyhow::{Context as _, Result, ensure};
+use clash_verge_logging::{Type, logging};
 use engine::{Counters, Endpoint, Plan};
 use model::{Action, RuleStats, Settings, Snapshot, Stored, View};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
-    sync::OnceLock,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::TcpStream,
-    sync::Mutex,
+    sync::{Mutex, Notify},
     time::{sleep, timeout},
 };
-use transport::Helper;
+use transport::{ChildProcess, Helper};
 
 pub use transport::run_helper;
 
+const NORMAL_SHUTDOWN_BUDGET: Duration = Duration::from_secs(9);
+const SESSION_ENDING_SHUTDOWN_BUDGET: Duration = Duration::from_millis(1500);
+const PENDING_EXIT_TICK_WAIT: Duration = Duration::from_millis(200);
+const PENDING_EXIT_SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
+
+// Lock ordering: always acquire `HELPER` before `STATE` when both are needed, and never hold
+// `STATE` across blocking/IPC helper operations so UI queries and tray reads stay non-blocking.
+static HELPER: Mutex<HelperSlot> = Mutex::const_new(HelperSlot::new());
 static STATE: Mutex<Option<Controller>> = Mutex::const_new(None);
-static STARTED: OnceLock<()> = OnceLock::new();
+static MONITOR: MonitorLifecycle = MonitorLifecycle::new();
+
+struct MonitorLifecycle {
+    running: AtomicBool,
+    wanted: AtomicBool,
+    wake: Notify,
+}
+
+impl MonitorLifecycle {
+    const fn new() -> Self {
+        Self {
+            running: AtomicBool::new(false),
+            wanted: AtomicBool::new(false),
+            wake: Notify::const_new(),
+        }
+    }
+
+    fn request_start(&self, is_exiting: bool) -> bool {
+        if is_exiting {
+            return false;
+        }
+        self.wanted.store(true, Ordering::Release);
+        if self
+            .running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            true
+        } else {
+            self.wake.notify_one();
+            false
+        }
+    }
+
+    fn mark_stopping_for_exit(&self) {
+        self.wanted.store(false, Ordering::Release);
+    }
+
+    /// Releases the running slot and returns `true` when a concurrent `request_start` raced
+    /// with loop teardown after exit was aborted, requiring an immediate respawn.
+    fn finish_run(&self, is_exiting: bool) -> bool {
+        self.running.store(false, Ordering::Release);
+        if !is_exiting && self.wanted.load(Ordering::Acquire) {
+            self.running
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        } else {
+            false
+        }
+    }
+
+    fn wake(&self) {
+        self.wake.notify_one();
+    }
+}
+
+struct HelperSlot {
+    helper: Option<Helper>,
+    applied: Option<Plan>,
+    probe: Option<(Option<Endpoint>, Instant, bool)>,
+    pending_exit: Option<ChildProcess>,
+}
+
+impl HelperSlot {
+    const fn new() -> Self {
+        Self {
+            helper: None,
+            applied: None,
+            probe: None,
+            pending_exit: None,
+        }
+    }
+
+    async fn reclaim_pending_exit(&mut self, wait: Duration) -> Result<()> {
+        let Some(process) = self.pending_exit.take() else {
+            return Ok(());
+        };
+        match process.wait_exit(wait).await {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                let pid = process.pid();
+                self.pending_exit = Some(process);
+                anyhow::bail!("Previous application proxy helper (PID {pid}) has not exited yet")
+            }
+            Err(error) => {
+                self.pending_exit = Some(process);
+                Err(error)
+            }
+        }
+    }
+
+    async fn stop_current(&mut self, budget: Duration) -> Option<anyhow::Error> {
+        let mut stop_error = None;
+        if let Some(helper) = self.helper.take() {
+            let outcome = helper.stop(budget).await;
+            if let Some(error) = outcome.error {
+                logging!(warn, Type::System, "Application proxy helper stop error: {error:#}");
+                stop_error = Some(error);
+            }
+            if let Some(process) = outcome.unexited_process {
+                self.pending_exit = Some(process);
+            }
+        } else if self.pending_exit.is_some() {
+            let wait = budget.min(PENDING_EXIT_SHUTDOWN_WAIT);
+            if let Err(error) = self.reclaim_pending_exit(wait).await {
+                stop_error = Some(error);
+            }
+        }
+        self.applied = None;
+        self.probe = None;
+        stop_error
+    }
+}
 
 #[derive(Default)]
 struct Controller {
     stored: Stored,
     snapshot: Snapshot,
-    helper: Option<Helper>,
-    applied: Option<Plan>,
-    probe: Option<(Option<Endpoint>, Instant, bool)>,
     previous: BTreeMap<u32, Counters>,
     sampled_at: Option<Instant>,
     saved_at: Option<Instant>,
@@ -190,6 +308,32 @@ fn rate(bytes: u64, elapsed: Duration) -> u64 {
         .map_or(0, |value| u64::try_from(value).unwrap_or(u64::MAX))
 }
 
+async fn query_global_node() -> (Option<String>, Option<u16>) {
+    let Ok(Ok(data)) = timeout(Duration::from_secs(1), Handle::mihomo().get_proxies()).await else {
+        return (None, None);
+    };
+    let mut name = "GLOBAL";
+    for _ in 0..16 {
+        let Some(proxy) = data.proxies.get(name) else { break };
+        if matches!(proxy.proxy_type, tauri_plugin_mihomo::models::ProxyType::LoadBalance) {
+            break;
+        }
+        if let Some(selected) = proxy.now.as_deref().filter(|value| !value.is_empty() && *value != name) {
+            name = selected;
+        } else if proxy.all.is_none() && name != "GLOBAL" {
+            let delay = proxy
+                .history
+                .last()
+                .map(|entry| entry.delay)
+                .filter(|delay| *delay != 0);
+            return (Some(name.to_owned()), delay);
+        } else {
+            break;
+        }
+    }
+    (None, None)
+}
+
 impl Controller {
     fn view(&self) -> View {
         View {
@@ -198,11 +342,7 @@ impl Controller {
         }
     }
 
-    async fn stop(&mut self) {
-        if let Some(helper) = self.helper.take() {
-            helper.stop().await;
-        }
-        self.applied = None;
+    fn mark_stopped(&mut self) {
         self.previous.clear();
         self.sampled_at = None;
         self.snapshot.running = false;
@@ -216,9 +356,7 @@ impl Controller {
         }
     }
 
-    async fn sample(&mut self) -> Result<()> {
-        let Some(helper) = &mut self.helper else { return Ok(()) };
-        let counts = helper.sample().await?;
+    fn apply_sample(&mut self, counts: Vec<(u32, Counters)>) {
         let instant = Instant::now();
         let elapsed = self
             .sampled_at
@@ -250,134 +388,255 @@ impl Controller {
             }
             self.dirty |= sent != 0 || received != 0;
         }
-        Ok(())
     }
 
-    async fn update_node(&mut self, global: bool) {
-        if !global {
-            self.snapshot.node = None;
-            self.snapshot.node_delay = None;
-            return;
-        }
-        if self
-            .node_checked_at
-            .is_some_and(|instant| instant.elapsed() < Duration::from_secs(10))
-        {
-            return;
-        }
-        self.node_checked_at = Some(Instant::now());
-        self.snapshot.node = None;
-        self.snapshot.node_delay = None;
-        let Ok(Ok(data)) = timeout(Duration::from_secs(1), Handle::mihomo().get_proxies()).await else {
-            return;
-        };
-        let mut name = "GLOBAL";
-        for _ in 0..16 {
-            let Some(proxy) = data.proxies.get(name) else { break };
-            if matches!(proxy.proxy_type, tauri_plugin_mihomo::models::ProxyType::LoadBalance) {
-                break;
-            }
-            if let Some(selected) = proxy.now.as_deref().filter(|value| !value.is_empty() && *value != name) {
-                name = selected;
-            } else if proxy.all.is_none() && name != "GLOBAL" {
-                self.snapshot.node = Some(name.to_owned());
-                self.snapshot.node_delay = proxy
-                    .history
-                    .last()
-                    .map(|entry| entry.delay)
-                    .filter(|delay| *delay != 0);
-                break;
-            } else {
-                break;
-            }
-        }
-    }
-
-    async fn tick(&mut self) -> Result<()> {
-        self.snapshot.tun_conflict = tun_active().await;
-        if self
-            .system_proxy_checked_at
-            .is_none_or(|time| time.elapsed() >= Duration::from_secs(3))
-        {
-            self.system_proxy_checked_at = Some(Instant::now());
-            self.snapshot.system_proxy = Config::verge().await.data_arc().enable_system_proxy.unwrap_or(false)
-                || sysproxy::Sysproxy::get_system_proxy().is_ok_and(|proxy| proxy.enable)
-                || sysproxy::Autoproxy::get_auto_proxy().is_ok_and(|proxy| proxy.enable);
-        }
-        let has_rules = self
-            .stored
-            .settings
-            .rules
-            .iter()
-            .any(|rule| rule.enabled && rule.action != Action::Direct);
-        if !self.stored.settings.enabled || !has_rules || self.snapshot.tun_conflict {
-            if self.helper.is_some() {
-                let _ = self.sample().await;
-            }
-            self.stop().await;
-            self.attempted = false;
-            self.snapshot.error = None;
-            return Ok(());
-        }
-        if self.helper.is_none() && !self.attempted {
-            self.attempted = true;
-            self.helper = Some(Helper::start().await?);
-        }
-        let Some(helper) = &mut self.helper else { return Ok(()) };
-        let (endpoint, bypass_ports, global) = endpoint_and_mode(self.stored.settings.send_domain_to_proxy).await;
-        if self
-            .probe
-            .as_ref()
-            .is_none_or(|(last, time, _)| last != &endpoint || time.elapsed() >= Duration::from_secs(3))
-        {
-            let ready = if let Some(endpoint) = &endpoint {
-                matches!(
-                    timeout(Duration::from_millis(450), socks_ready(endpoint)).await,
-                    Ok(Ok(true))
-                )
-            } else {
-                false
-            };
-            self.probe = Some((endpoint.clone(), Instant::now(), ready));
-        }
-        let ready = self.probe.as_ref().is_some_and(|(_, _, ready)| *ready);
-        let plan = Plan {
-            endpoint,
-            bypass_ports,
-            rules: self
-                .stored
-                .settings
-                .rules
-                .iter()
-                .map(engine::EngineRule::from)
-                .collect(),
-            fail_open: self.stored.settings.fail_open,
-            ready,
-        };
-        if self.applied.as_ref() != Some(&plan) {
-            helper.apply(plan.clone()).await?;
-            self.applied = Some(plan);
-        }
-        self.sample().await?;
-        self.snapshot.running = true;
-        self.snapshot.endpoint_ready = ready;
-        self.snapshot.error = None;
-        self.update_node(global && ready).await;
-        Ok(())
-    }
-
-    async fn persist_totals(&mut self, force: bool) -> Result<()> {
-        if self.dirty
+    fn needs_persist(&self, force: bool) -> bool {
+        self.dirty
             && (force
                 || self
                     .saved_at
                     .is_none_or(|instant| instant.elapsed() >= Duration::from_secs(15)))
-        {
-            save(&self.stored).await?;
-            self.saved_at = Some(Instant::now());
-            self.dirty = false;
+    }
+}
+
+async fn persist_totals_if_needed(force: bool) -> Result<()> {
+    let to_save = {
+        let mut guard = STATE.lock().await;
+        let state = load(&mut guard).await?;
+        let snapshot = state.needs_persist(force).then(|| state.stored.clone());
+        drop(guard);
+        snapshot
+    };
+    if let Some(stored) = to_save {
+        save(&stored).await?;
+        let mut guard = STATE.lock().await;
+        if let Some(state) = guard.as_mut() {
+            state.saved_at = Some(Instant::now());
+            state.dirty = false;
         }
-        Ok(())
+        drop(guard);
+    }
+    Ok(())
+}
+
+async fn refresh_system_proxy_status() {
+    let sysproxy_enabled = Config::verge().await.data_arc().enable_system_proxy.unwrap_or(false)
+        || sysproxy::Sysproxy::get_system_proxy().is_ok_and(|proxy| proxy.enable)
+        || sysproxy::Autoproxy::get_auto_proxy().is_ok_and(|proxy| proxy.enable);
+    let mut guard = STATE.lock().await;
+    if let Some(state) = guard.as_mut() {
+        state.snapshot.system_proxy = sysproxy_enabled;
+    }
+    drop(guard);
+}
+
+async fn stop_when_inactive(slot: &mut HelperSlot) {
+    if let Some(helper) = slot.helper.as_mut()
+        && let Ok(counts) = helper.sample().await
+    {
+        let mut guard = STATE.lock().await;
+        if let Some(state) = guard.as_mut() {
+            state.apply_sample(counts);
+        }
+        drop(guard);
+    }
+    let stop_error = slot.stop_current(NORMAL_SHUTDOWN_BUDGET).await;
+    let mut guard = STATE.lock().await;
+    if let Some(state) = guard.as_mut() {
+        state.mark_stopped();
+        state.attempted = false;
+        state.snapshot.error = stop_error.map(|error| format!("{error:#}"));
+        osd::publish(&state.stored.settings, &state.snapshot);
+    }
+    drop(guard);
+    if let Err(error) = persist_totals_if_needed(false).await {
+        let mut guard = STATE.lock().await;
+        if let Some(state) = guard.as_mut() {
+            state.snapshot.error = Some(format!("{error:#}"));
+        }
+        drop(guard);
+    }
+}
+
+async fn tick_active_helper(slot: &mut HelperSlot, settings: &Settings, attempted: bool) -> Result<(bool, bool)> {
+    if slot.helper.as_ref().is_some_and(Helper::has_exited) {
+        let _ = slot.stop_current(Duration::from_millis(500)).await;
+        anyhow::bail!("Application proxy helper exited unexpectedly");
+    }
+
+    if slot.helper.is_none() && !attempted {
+        slot.reclaim_pending_exit(PENDING_EXIT_TICK_WAIT).await?;
+        ensure!(
+            !Handle::global().is_exiting(),
+            "Application is exiting; refusing to start application proxy helper"
+        );
+        {
+            let mut guard = STATE.lock().await;
+            if let Some(state) = guard.as_mut() {
+                state.attempted = true;
+            }
+            drop(guard);
+        }
+        match Helper::start().await {
+            Ok(helper) => slot.helper = Some(helper),
+            Err((error, unexited)) => {
+                if let Some(process) = unexited {
+                    slot.pending_exit = Some(process);
+                }
+                return Err(error);
+            }
+        }
+    }
+
+    let Some(helper) = slot.helper.as_mut() else {
+        return Ok((false, false));
+    };
+
+    let (endpoint, bypass_ports, global) = endpoint_and_mode(settings.send_domain_to_proxy).await;
+    if slot
+        .probe
+        .as_ref()
+        .is_none_or(|(last, time, _)| last != &endpoint || time.elapsed() >= Duration::from_secs(3))
+    {
+        let ready = if let Some(endpoint) = &endpoint {
+            matches!(
+                timeout(Duration::from_millis(450), socks_ready(endpoint)).await,
+                Ok(Ok(true))
+            )
+        } else {
+            false
+        };
+        slot.probe = Some((endpoint.clone(), Instant::now(), ready));
+    }
+    let ready = slot.probe.as_ref().is_some_and(|(_, _, ready)| *ready);
+    let plan = Plan {
+        endpoint,
+        bypass_ports,
+        rules: settings.rules.iter().map(engine::EngineRule::from).collect(),
+        fail_open: settings.fail_open,
+        ready,
+    };
+    if slot.applied.as_ref() != Some(&plan) {
+        helper.apply(plan.clone()).await?;
+        slot.applied = Some(plan);
+    }
+    let counts = helper.sample().await?;
+    {
+        let mut guard = STATE.lock().await;
+        if let Some(state) = guard.as_mut() {
+            state.apply_sample(counts);
+            state.snapshot.running = true;
+            state.snapshot.endpoint_ready = ready;
+            state.snapshot.error = None;
+        }
+        drop(guard);
+    }
+    Ok((true, global && ready))
+}
+
+async fn refresh_global_node_if_due(check_global_node: bool) {
+    let should_query_node = {
+        let mut guard = STATE.lock().await;
+        let query = if let Some(state) = guard.as_mut() {
+            if !check_global_node {
+                state.snapshot.node = None;
+                state.snapshot.node_delay = None;
+                false
+            } else if state
+                .node_checked_at
+                .is_none_or(|instant| instant.elapsed() >= Duration::from_secs(10))
+            {
+                state.node_checked_at = Some(Instant::now());
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        drop(guard);
+        query
+    };
+    if should_query_node {
+        let (node, delay) = query_global_node().await;
+        let mut guard = STATE.lock().await;
+        if let Some(state) = guard.as_mut() {
+            state.snapshot.node = node;
+            state.snapshot.node_delay = delay;
+        }
+        drop(guard);
+    }
+}
+
+async fn run_tick(slot: &mut HelperSlot) -> u64 {
+    let tun_conflict = tun_active().await;
+
+    let (settings, check_sysproxy, attempted) = {
+        let mut guard = STATE.lock().await;
+        let Ok(state) = load(&mut guard).await else {
+            return 2000;
+        };
+        state.snapshot.tun_conflict = tun_conflict;
+        let check_sysproxy = state
+            .system_proxy_checked_at
+            .is_none_or(|time| time.elapsed() >= Duration::from_secs(3));
+        if check_sysproxy {
+            state.system_proxy_checked_at = Some(Instant::now());
+        }
+        let values = (state.stored.settings.clone(), check_sysproxy, state.attempted);
+        drop(guard);
+        values
+    };
+
+    if check_sysproxy {
+        refresh_system_proxy_status().await;
+    }
+
+    let has_rules = settings
+        .rules
+        .iter()
+        .any(|rule| rule.enabled && rule.action != Action::Direct);
+    if !settings.enabled || !has_rules || tun_conflict || Handle::global().is_exiting() {
+        stop_when_inactive(slot).await;
+        return 1000;
+    }
+
+    match tick_active_helper(slot, &settings, attempted).await {
+        Ok((true, check_global_node)) => refresh_global_node_if_due(check_global_node).await,
+        Ok((false, _)) => {}
+        Err(error) => {
+            let _ = slot.stop_current(NORMAL_SHUTDOWN_BUDGET).await;
+            let mut guard = STATE.lock().await;
+            if let Some(state) = guard.as_mut() {
+                state.mark_stopped();
+                state.snapshot.error = Some(format!("{error:#}"));
+            }
+            drop(guard);
+        }
+    }
+
+    if let Err(error) = persist_totals_if_needed(false).await {
+        let mut guard = STATE.lock().await;
+        if let Some(state) = guard.as_mut() {
+            state.snapshot.error = Some(format!("{error:#}"));
+        }
+        drop(guard);
+    }
+
+    {
+        let guard = STATE.lock().await;
+        let interval = if let Some(state) = guard.as_ref() {
+            osd::publish(&state.stored.settings, &state.snapshot);
+            if state.stored.settings.enabled {
+                state.stored.settings.overlay.refresh_ms
+            } else {
+                1000
+            }
+        } else {
+            2000
+        };
+        drop(guard);
+        interval
     }
 }
 
@@ -483,9 +742,7 @@ pub async fn save_settings(settings: Value) -> Result<Value> {
             .snapshot
             .rules
             .retain(|id, _| stored.settings.rules.iter().any(|rule| rule.id == *id));
-        if state.helper.is_none() {
-            state.attempted = false;
-        }
+        state.attempted = false;
         state.stored = stored;
         osd::publish(&state.stored.settings, &state.snapshot);
         drop(guard);
@@ -523,9 +780,7 @@ pub(crate) async fn toggle_tray(switch: TraySwitch) -> Result<()> {
                     "Turn off TUN before enabling application proxy"
                 );
                 stored.settings.enabled = enabled;
-                if state.helper.is_none() {
-                    state.attempted = false;
-                }
+                state.attempted = false;
             }
             TraySwitch::GlobalOverlay => stored.settings.overlay.global = !stored.settings.overlay.global,
             TraySwitch::WindowOverlay => stored.settings.overlay.windows = !stored.settings.overlay.windows,
@@ -540,10 +795,22 @@ pub(crate) async fn toggle_tray(switch: TraySwitch) -> Result<()> {
 }
 
 pub async fn reset_totals() -> Result<Value> {
+    let sample = {
+        let mut slot = HELPER.lock().await;
+        let counts = if let Some(helper) = slot.helper.as_mut() {
+            helper.sample().await.ok()
+        } else {
+            None
+        };
+        drop(slot);
+        counts
+    };
     {
         let mut guard = STATE.lock().await;
         let state = load(&mut guard).await?;
-        let _ = state.sample().await;
+        if let Some(counts) = sample {
+            state.apply_sample(counts);
+        }
         let mut stored = state.stored.clone();
         stored.totals.clear();
         save(&stored).await?;
@@ -577,43 +844,83 @@ pub(crate) async fn save_overlay_position(x: i32, y: i32) {
     }
 }
 
-pub(crate) async fn shutdown() {
-    let mut guard = STATE.lock().await;
-    if let Some(state) = guard.as_mut() {
-        let _ = state.sample().await;
-        state.stop().await;
-        let _ = state.persist_totals(true).await;
+async fn shutdown_with_budget(budget: Duration) {
+    MONITOR.wake();
+    let sample = {
+        let mut slot = HELPER.lock().await;
+        let counts = if let Some(helper) = slot.helper.as_mut() {
+            timeout(Duration::from_millis(500), helper.sample())
+                .await
+                .ok()
+                .and_then(Result::ok)
+        } else {
+            None
+        };
+        let _ = slot.stop_current(budget).await;
+        drop(slot);
+        counts
+    };
+    {
+        let mut guard = STATE.lock().await;
+        if let Some(state) = guard.as_mut() {
+            if let Some(counts) = sample {
+                state.apply_sample(counts);
+            }
+            state.mark_stopped();
+            osd::publish(&state.stored.settings, &state.snapshot);
+        }
+        drop(guard);
     }
+    let _ = persist_totals_if_needed(true).await;
+}
+
+pub(crate) async fn shutdown() {
+    shutdown_with_budget(NORMAL_SHUTDOWN_BUDGET).await;
+}
+
+pub(crate) async fn shutdown_for_session_ending() {
+    shutdown_with_budget(SESSION_ENDING_SHUTDOWN_BUDGET).await;
+}
+
+fn spawn_monitor_task() {
+    tauri::async_runtime::spawn(async {
+        struct MonitorRunGuard;
+        impl Drop for MonitorRunGuard {
+            fn drop(&mut self) {
+                if MONITOR.finish_run(Handle::global().is_exiting()) {
+                    spawn_monitor_task();
+                }
+            }
+        }
+
+        let _guard = MonitorRunGuard;
+        loop {
+            if Handle::global().is_exiting() {
+                MONITOR.mark_stopping_for_exit();
+                break;
+            }
+            let interval = {
+                let mut slot = HELPER.lock().await;
+                let interval = run_tick(&mut slot).await;
+                drop(slot);
+                interval
+            };
+            if Handle::global().is_exiting() {
+                MONITOR.mark_stopping_for_exit();
+                break;
+            }
+            tokio::select! {
+                () = sleep(Duration::from_millis(interval)) => {}
+                () = MONITOR.wake.notified() => {}
+            }
+        }
+    });
 }
 
 pub fn start_monitor() {
-    STARTED.get_or_init(|| {
-        tauri::async_runtime::spawn(async {
-            while !Handle::global().is_exiting() {
-                let interval = {
-                    let mut guard = STATE.lock().await;
-                    if let Ok(state) = load(&mut guard).await {
-                        if let Err(error) = state.tick().await {
-                            state.snapshot.error = Some(format!("{error:#}"));
-                            state.stop().await;
-                        }
-                        if let Err(error) = state.persist_totals(false).await {
-                            state.snapshot.error = Some(format!("{error:#}"));
-                        }
-                        osd::publish(&state.stored.settings, &state.snapshot);
-                        if state.stored.settings.enabled {
-                            state.stored.settings.overlay.refresh_ms
-                        } else {
-                            1000
-                        }
-                    } else {
-                        2000
-                    }
-                };
-                sleep(Duration::from_millis(interval)).await;
-            }
-        });
-    });
+    if MONITOR.request_start(Handle::global().is_exiting()) {
+        spawn_monitor_task();
+    }
 }
 
 #[cfg(test)]
@@ -621,6 +928,9 @@ pub fn start_monitor() {
 mod tests {
     use super::*;
     use model::{Protocol, Rule};
+    use std::os::windows::io::IntoRawHandle as _;
+    use std::process::Command;
+    use windows_sys::Win32::Foundation::HANDLE;
 
     #[test]
     fn validate_deduplicates_normalized_executable_patterns_silently() {
@@ -677,5 +987,67 @@ mod tests {
         assert_eq!(settings.rules[1].target_ports, "443");
         assert_eq!(settings.rules[1].protocol, Protocol::Tcp);
         assert_eq!(last_id, 2);
+    }
+
+    #[test]
+    fn monitor_lifecycle_restarts_after_aborted_exit_and_handles_teardown_race() {
+        let lifecycle = MonitorLifecycle::new();
+
+        // Initial start claims the monitor slot; duplicate start only wakes.
+        assert!(lifecycle.request_start(false));
+        assert!(!lifecycle.request_start(false));
+
+        // While exiting, new starts are ignored.
+        assert!(!lifecycle.request_start(true));
+
+        // Monitor sees exiting=true and tears down cleanly.
+        lifecycle.mark_stopping_for_exit();
+        assert!(!lifecycle.finish_run(true));
+
+        // Exit is aborted (is_exiting becomes false): monitor can restart cleanly.
+        assert!(lifecycle.request_start(false));
+
+        // Simulate teardown race: monitor saw exiting=true and cleared `wanted`, then exit
+        // aborted and `request_start(false)` arrived BEFORE `finish_run(false)`.
+        lifecycle.mark_stopping_for_exit();
+        assert!(!lifecycle.request_start(false));
+        assert!(lifecycle.finish_run(false));
+
+        // Cleanup to stopped state.
+        lifecycle.mark_stopping_for_exit();
+        assert!(!lifecycle.finish_run(true));
+    }
+
+    #[tokio::test]
+    async fn helper_slot_blocks_restart_until_previous_process_exits() -> Result<()> {
+        let child = Command::new("ping.exe")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn child process");
+        let pid = child.id();
+        let raw = child.into_raw_handle() as HANDLE;
+        let process = ChildProcess::from_raw_handle_for_test(pid, raw)?;
+
+        let mut slot = HelperSlot::new();
+        slot.pending_exit = Some(process.clone());
+
+        let blocked = slot.reclaim_pending_exit(Duration::from_millis(50)).await;
+        assert!(blocked.is_err(), "must not clear pending_exit while process is alive");
+        assert!(slot.pending_exit.is_some());
+
+        process.terminate_fallback()?;
+        slot.reclaim_pending_exit(Duration::from_secs(2)).await?;
+        assert!(slot.pending_exit.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn helper_slot_repeated_stop_is_idempotent() {
+        let mut slot = HelperSlot::new();
+        assert!(slot.stop_current(Duration::from_millis(100)).await.is_none());
+        assert!(slot.stop_current(Duration::from_millis(100)).await.is_none());
     }
 }
