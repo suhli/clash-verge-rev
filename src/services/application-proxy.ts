@@ -8,8 +8,8 @@ import {
 } from './cmds'
 import { mutate } from './mutate'
 
-export type ApplicationAction = 'proxy' | 'direct' | 'block'
-export type ApplicationProtocol = 'both' | 'tcp' | 'udp'
+type ApplicationAction = 'proxy' | 'direct' | 'block'
+type ApplicationProtocol = 'both' | 'tcp' | 'udp'
 export type ApplicationRule = {
   id: number
   name: string
@@ -64,7 +64,7 @@ export type ApplicationSettings = {
   rules: ApplicationRule[]
   overlay: ApplicationOverlay
 }
-export type ApplicationStats = {
+type ApplicationStats = {
   uploadRate: number
   downloadRate: number
   uploadTotal: number
