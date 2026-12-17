@@ -650,16 +650,39 @@ where
     }
 }
 
+#[cfg(test)]
 async fn serve_with_engine<P, E>(pipe: &mut P, engine: &mut E) -> Result<()>
 where
     P: AsyncRead + AsyncWrite + Unpin + Send,
     E: ProxyEngine,
 {
+    serve_with_engine_and_pause(pipe, engine, || false).await
+}
+
+async fn serve_with_engine_and_pause<P, E, F>(pipe: &mut P, engine: &mut E, is_paused: F) -> Result<()>
+where
+    P: AsyncRead + AsyncWrite + Unpin + Send,
+    E: ProxyEngine,
+    F: Fn() -> bool + Send + Sync,
+{
     write(pipe, &Reply::Ready).await?;
     let mut stopped_explicitly = false;
     let result = async {
         loop {
-            match read::<Request>(pipe).await? {
+            let request = tokio::select! {
+                req = read::<Request>(pipe) => req?,
+                () = async {
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        if is_paused() {
+                            break;
+                        }
+                    }
+                } => {
+                    break Ok(());
+                }
+            };
+            match request {
                 Request::Apply(plan) => {
                     let reply = match engine.apply(plan) {
                         Ok(()) => Reply::Applied,
@@ -699,13 +722,17 @@ where
 }
 
 async fn serve(pid: u32, nonce: &str) -> Result<()> {
+    serve_with_mutex(pid, nonce, HELPER_MUTEX_NAME).await
+}
+
+async fn serve_with_mutex(pid: u32, nonce: &str, mutex_name: &str) -> Result<()> {
     let mut pipe = ClientOptions::new().open(pipe_name(pid, nonce))?;
     let mut peer = 0;
     ensure!(
         unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle() as HANDLE, &mut peer) } != 0 && peer == pid,
         "Unexpected application proxy pipe server"
     );
-    let Some(_instance_guard) = HelperInstanceGuard::try_acquire(HELPER_MUTEX_NAME)? else {
+    let Some(_instance_guard) = HelperInstanceGuard::try_acquire(mutex_name)? else {
         let _ = write(
             &mut pipe,
             &Reply::Error("Another application proxy helper is already running".into()),
@@ -714,7 +741,12 @@ async fn serve(pid: u32, nonce: &str) -> Result<()> {
         bail!("Another application proxy helper is already running");
     };
     let mut engine = Engine::default();
-    serve_with_engine(&mut pipe, &mut engine).await
+    serve_with_engine_and_pause(
+        &mut pipe,
+        &mut engine,
+        super::maintenance::is_current_install_maintenance_paused,
+    )
+    .await
 }
 
 pub fn run_helper() -> Option<ExitCode> {
@@ -821,7 +853,8 @@ mod tests {
         getrandom::fill(&mut secret).map_err(|error| anyhow!("{error}"))?;
         let nonce = secret.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
         let mut pipe = pipe_server(&pipe_name(pid, &nonce))?;
-        let peer = tokio::spawn(async move { serve(pid, &nonce).await });
+        let test_mutex = format!(r"Local\ClashVerge-HandshakeTest-{pid}-{nonce}");
+        let peer = tokio::spawn(async move { serve_with_mutex(pid, &nonce, &test_mutex).await });
         timeout(Duration::from_secs(5), async {
             pipe.connect().await?;
             ensure!(matches!(read(&mut pipe).await?, Reply::Ready));
@@ -1007,6 +1040,36 @@ mod tests {
             .expect_err("cancelled call must fail");
         assert!(cancel_err.to_string().contains("cancelled"));
         assert!(pipe2.is_none(), "pipe must be poisoned after cancellation");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn maintenance_pause_stops_helper_engine_gracefully_without_shutdown_request() -> Result<()> {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let paused = Arc::new(AtomicBool::new(false));
+        let stop_calls = Arc::new(AtomicUsize::new(0));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let mut engine = FakeEngine {
+            stop_calls: Arc::clone(&stop_calls),
+            stop_completed: Arc::clone(&stopped),
+            stop_error: None,
+            stop_delay: Duration::ZERO,
+        };
+        let paused_for_server = Arc::clone(&paused);
+        let server_task = tokio::spawn(async move {
+            serve_with_engine_and_pause(&mut server, &mut engine, move || {
+                paused_for_server.load(Ordering::Acquire)
+            })
+            .await
+        });
+
+        assert!(matches!(read::<Reply>(&mut client).await?, Reply::Ready));
+        paused.store(true, Ordering::Release);
+        server_task.await??;
+        assert!(
+            stopped.load(Ordering::Acquire),
+            "maintenance pause must call engine.stop() even without Request::Shutdown"
+        );
         Ok(())
     }
 }

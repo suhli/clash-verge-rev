@@ -85,6 +85,15 @@ Var ExistingVersionKind
 Var Webview2DownloadResult
 Var Webview2InstallExitCode
 
+{{#if installer_hooks}}
+!searchparse /noerrors "{{installer_hooks}}" "" _PB_HOOKS_DIR "\core-hashes.nsh"
+!ifdef _PB_HOOKS_DIR
+  !if "${_PB_HOOKS_DIR}" != ""
+    !include "${_PB_HOOKS_DIR}\proxybridge-hooks.nsh"
+  !endif
+!endif
+{{/if}}
+
 Name "${PRODUCTNAME}"
 BrandingText "${COPYRIGHT}"
 OutFile "${OUTFILE}"
@@ -343,6 +352,9 @@ Function PageLeaveReinstall
     ${If} $R0 = 1
       StrCpy $KeepAutoLaunch 1
     ${EndIf}
+    !ifmacrodef ProxyBridgePreCleanupIfPresent
+      !insertmacro ProxyBridgePreCleanupIfPresent
+    !endif
     !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 
     HideWindow
@@ -356,6 +368,7 @@ Function PageLeaveReinstall
       ReadRegStr $R1 SHCTX "${UNINSTKEY}" "UninstallString"
       ${IfThen} $UpdateMode = 1 ${|} StrCpy $R1 "$R1 /UPDATE" ${|} ; append /UPDATE
       ${IfThen} $KeepAutoLaunch = 1 ${|} StrCpy $R1 "$R1 /KEEPAUTOLAUNCH" ${|}
+      ${IfThen} $R0 <> 0 ${|} StrCpy $R1 "$R1 /KEEPPROXYBRIDGE" ${|}
       ${IfThen} $PassiveMode = 1 ${|} StrCpy $R1 "$R1 /P" ${|} ; append /P
       StrCpy $R1 "$R1 _?=$4" ; append uninstall directory
       ExecWait '$R1' $0
@@ -385,6 +398,9 @@ Function PageLeaveReinstall
     Return
 
   reinst_done:
+    !ifmacrodef ProxyBridgePreCleanupIfPresent
+      !insertmacro ProxyBridgePreCleanupIfPresent
+    !endif
     !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 FunctionEnd
 
@@ -418,10 +434,18 @@ Var AppStartMenuFolder
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_FUNCTION RunMainBinary
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
+!ifmacrodef ProxyBridgeFinishPageHelper
+  !define MUI_PAGE_CUSTOMFUNCTION_SHOW FinishPageShow
+!endif
 !insertmacro MUI_PAGE_FINISH
+!ifmacrodef ProxyBridgeFinishPageHelper
+  !insertmacro ProxyBridgeFinishPageHelper
+!endif
 
 Function RunMainBinary
-  nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""
+  ${If} $ProxyBridgeRebootRequired <> 1
+    nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""
+  ${EndIf}
 FunctionEnd
 
 ; Uninstaller Pages
@@ -488,6 +512,9 @@ FunctionEnd
 !endif
 !ifdef LANG_VIETNAMESE
   LangString serviceReinstallFailed ${LANG_VIETNAMESE} "Không thể cài lại dịch vụ ${PRODUCTNAME} (mã $0). Hãy mở ${PRODUCTNAME} và cài lại dịch vụ để khôi phục chế độ dịch vụ."
+!endif
+!ifmacrodef ProxyBridgeLangStrings
+  !insertmacro ProxyBridgeLangStrings
 !endif
 
 !macro RecordVergeService
@@ -680,6 +707,27 @@ FunctionEnd
     !else
       nsis_tauri_utils::KillProcess "clash-meta.exe"
     !endif
+  ${EndIf}
+!macroend
+
+!macro StopVergeServiceIfRunning
+  ; Cleanly stop a running clash_verge_service before overwriting binaries (including
+  ; when Clash Verge was previously uninstalled but the service was left running).
+  SimpleSC::ExistsService "clash_verge_service"
+  Pop $0
+  ${If} $0 == 0
+    SimpleSC::ServiceIsRunning "clash_verge_service"
+    Pop $0
+    Pop $1
+    ${If} $0 == 0
+    ${AndIf} $1 == 1
+      DetailPrint "Stopping running ${PRODUCTNAME} Service before install..."
+      SimpleSC::StopService "clash_verge_service" 1 30
+      Pop $0
+      ${If} $0 != 0
+        DetailPrint "StopService clash_verge_service returned $0"
+      ${EndIf}
+    ${EndIf}
   ${EndIf}
 !macroend
 
@@ -983,6 +1031,12 @@ Section Install
 
   nsExec::Exec 'netsh int tcp res'
 
+  ; Always run pre-cleanup in Section Install (even if $INSTDIR files were already uninstalled)
+  ; so leftover clash_verge_service or owned/orphaned WinDivert services are stopped before copying.
+  !insertmacro StopVergeServiceIfRunning
+  !ifmacrodef ProxyBridgePreCleanupAlways
+    !insertmacro ProxyBridgePreCleanupAlways
+  !endif
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
   !insertmacro CheckAllVergeProcesses
 
@@ -1027,16 +1081,24 @@ Section Install
 
   !insertmacro SetContext
 
-  ; Copy main executable
-  File "${MAINBINARYSRCPATH}"
-
-  ; Copy resources
+  ; Copy resources (ProxyBridge/WinDivert files are staged for SHA-256 verified atomic sync)
   {{#each resources_dirs}}
     CreateDirectory "$INSTDIR\\{{this}}"
   {{/each}}
   {{#each resources}}
-    File /a "/oname={{this.[1]}}" "{{no-escape @key}}"
+    !ifmacrodef InstallResourceFile
+      !insertmacro InstallResourceFile "{{this.[1]}}" "{{no-escape @key}}"
+    !else
+      File /a "/oname={{this.[1]}}" "{{no-escape @key}}"
+    !endif
   {{/each}}
+
+  ; Copy main executable (and synchronize staged ProxyBridge/WinDivert files when bundled)
+  !ifdef PROXYBRIDGE_BUNDLED_INSTALL
+    !insertmacro ProxyBridgeSyncFiles
+  !else
+    File "${MAINBINARYSRCPATH}"
+  !endif
 
   ; Copy external binaries
   {{#each binaries}}
@@ -1140,6 +1202,9 @@ Section Install
   !ifmacrodef NSIS_HOOK_POSTINSTALL
     !insertmacro NSIS_HOOK_POSTINSTALL
   !endif
+  !ifmacrodef ProxyBridgeReleaseLock
+    !insertmacro ProxyBridgeReleaseLock
+  !endif
 
   ; Auto close this page for passive mode
   ${If} $PassiveMode = 1
@@ -1150,12 +1215,14 @@ SectionEnd
 Function .onInstSuccess
   ; Check for `/R` flag only in silent and passive installers because
   ; GUI installer has a toggle for the user to (re)start the app
-  ${If} $PassiveMode = 1
-  ${OrIf} ${Silent}
-    ${GetOptions} $CMDLINE "/R" $R0
-    ${IfNot} ${Errors}
-      ${GetOptions} $CMDLINE "/ARGS" $R0
-      nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "$R0"
+  ${If} $ProxyBridgeRebootRequired <> 1
+    ${If} $PassiveMode = 1
+    ${OrIf} ${Silent}
+      ${GetOptions} $CMDLINE "/R" $R0
+      ${IfNot} ${Errors}
+        ${GetOptions} $CMDLINE "/ARGS" $R0
+        nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "$R0"
+      ${EndIf}
     ${EndIf}
   ${EndIf}
 FunctionEnd
@@ -1183,6 +1250,11 @@ Function un.onInit
   ${IfNot} ${Errors}
     StrCpy $KeepAutoLaunch 1
   ${EndIf}
+
+  ${GetOptions} $CMDLINE "/KEEPPROXYBRIDGE" $KeepProxyBridge
+  ${IfNot} ${Errors}
+    StrCpy $KeepProxyBridge 1
+  ${EndIf}
 FunctionEnd
 
 Section Uninstall
@@ -1191,6 +1263,9 @@ Section Uninstall
     !insertmacro NSIS_HOOK_PREUNINSTALL
   !endif
 
+  !ifmacrodef ProxyBridgeUninstallCleanup
+    !insertmacro ProxyBridgeUninstallCleanup
+  !endif
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
   !insertmacro CheckAllVergeProcesses
   !insertmacro RemoveVergeService
@@ -1234,7 +1309,11 @@ Section Uninstall
 
   ; Delete resources
   {{#each resources}}
-    Delete "$INSTDIR\\{{this.[1]}}"
+    !ifmacrodef UninstallResourceFile
+      !insertmacro UninstallResourceFile "{{this.[1]}}"
+    !else
+      Delete "$INSTDIR\\{{this.[1]}}"
+    !endif
   {{/each}}
 
   ; Delete external binaries

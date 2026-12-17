@@ -1,4 +1,5 @@
 mod engine;
+mod maintenance;
 mod model;
 mod osd;
 mod process;
@@ -30,7 +31,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use transport::{ChildProcess, Helper, StopFailureKind};
 
-pub use transport::run_helper;
+pub fn run_helper() -> Option<std::process::ExitCode> {
+    maintenance::run_maintenance_cli().or_else(transport::run_helper)
+}
 
 // Calibrated to ProxyBridge_Stop() wait bounds while keeping interactive stop bounded.
 const NORMAL_SHUTDOWN_BUDGET: Duration = Duration::from_secs(20);
@@ -851,6 +854,11 @@ async fn tick_active_helper(slot: &mut HelperSlot, attempted: bool) -> Result<(b
             !is_shutdown_or_exiting(),
             "Application is shutting down; refusing to start application proxy helper"
         );
+        ensure!(
+            !maintenance::is_current_install_maintenance_paused(),
+            "Application proxy is paused while installation or uninstallation is in progress"
+        );
+        maintenance::check_current_install_pending_reboot_guard()?;
         {
             let mut guard = STATE.lock().await;
             if let Some(state) = guard.as_mut() {
@@ -892,7 +900,11 @@ async fn tick_active_helper(slot: &mut HelperSlot, attempted: bool) -> Result<(b
     if is_shutdown_or_exiting() {
         return Ok((false, false));
     }
-    if !settings.enabled || !has_active_proxy_rules(&settings) || tun_active().await {
+    if !settings.enabled
+        || !has_active_proxy_rules(&settings)
+        || tun_active().await
+        || maintenance::is_current_install_maintenance_paused()
+    {
         stop_when_inactive(slot).await;
         return Ok((false, false));
     }
@@ -1027,7 +1039,11 @@ async fn run_tick(slot: &mut HelperSlot) -> u64 {
         return 1000;
     }
 
-    if !settings.enabled || !has_active_proxy_rules(&settings) || tun_conflict {
+    if !settings.enabled
+        || !has_active_proxy_rules(&settings)
+        || tun_conflict
+        || maintenance::is_current_install_maintenance_paused()
+    {
         stop_when_inactive(slot).await;
         return 1000;
     }

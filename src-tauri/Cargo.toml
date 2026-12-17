@@ -35,6 +35,7 @@ proxybridge-bundled = [
   "windows-sys/Win32_System_LibraryLoader",
   "windows-sys/Win32_System_Pipes",
   "windows-sys/Win32_System_Registry",
+  "windows-sys/Win32_System_Services",
   "windows-sys/Win32_UI_Accessibility",
   "windows-sys/Win32_UI_HiDpi",
   "windows-sys/Win32_UI_Shell",
