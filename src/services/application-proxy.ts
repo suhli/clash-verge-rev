@@ -20,7 +20,7 @@ export type ApplicationAction = 'proxy' | 'direct' | 'block'
 export type ApplicationProtocol = 'both' | 'tcp' | 'udp'
 export type ApplicationRouteMode = 'default' | 'rule' | 'globalNode' | 'ruleSet'
 
-export type DependencyHealthStatus =
+type DependencyHealthStatus =
   | 'notInstalled'
   | 'ready'
   | 'incompatibleVersion'
@@ -36,7 +36,7 @@ export type ExtensionAuthStatus =
   | 'authorized'
   | 'needsReboot'
 
-export type CliLifecyclePhase =
+type CliLifecyclePhase =
   | 'stopped'
   | 'starting'
   | 'waitingExtensionApproval'
@@ -55,7 +55,7 @@ export type DependencyTaskPhase =
   | 'failed'
   | 'cancelled'
 
-export type CompatibleReleaseInfo = {
+type CompatibleReleaseInfo = {
   version: string
   tag: string
   assetName: string
@@ -66,7 +66,7 @@ export type CompatibleReleaseInfo = {
   publishedAt: string | null
 }
 
-export type VerifiedPackageInfo = {
+type VerifiedPackageInfo = {
   version: string
   assetName: string
   sha256: string
@@ -118,7 +118,7 @@ export type ApplicationSettings = {
   ruleSets: CustomRuleSet[]
 }
 
-export type ProxyBridgeInstallStatus = {
+type ProxyBridgeInstallStatus = {
   installed: boolean
   binaryPath: string | null
   version: string | null
@@ -137,7 +137,7 @@ export type ProxyBridgeInstallStatus = {
   cliPhase: CliLifecyclePhase
 }
 
-export type RoutingOptions = {
+type RoutingOptions = {
   groups: string[]
   nodes: string[]
 }
