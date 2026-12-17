@@ -2,10 +2,10 @@
 
 ## 1. Submodule & Core ABI Contract
 
-- **Submodule**: `third-party/ProxyBridge` tracks `suhli/ProxyBridge` branch `verge-integration` (currently pinned to `e9a9c6e`, based on upstream `v4.4.0_Windows`).
+- **Submodule**: `third-party/ProxyBridge` tracks `suhli/ProxyBridge` branch `verge-integration` (currently pinned to `2cd8996`, based on upstream `v4.4.0_Windows`).
 - **Bundled Runtime**: `scripts/portable.ps1` and `.github/workflows/windows-setup.yml` build `third-party/ProxyBridge/Windows` with CMake (`-DWINDIVERT_ROOT=...`) and stage `ProxyBridgeCore.dll`, `WinDivert.dll`, and `WinDivert64.sys` into `resources/proxybridge/`.
 - **FFI Compatibility**: `src-tauri/src/application_proxy/engine.rs` loads the 9 required C ABI exports (`ProxyBridge_Start`, `ProxyBridge_Stop`, `ProxyBridge_ApplicationRunning`, `ProxyBridge_ReplaceApplicationRules`, `ProxyBridge_GetApplicationStats`, `ProxyBridge_MatchesProcess`, `ProxyBridge_AddProxyConfig`, `ProxyBridge_EditProxyConfig`, `ProxyBridge_SetLocalBypassPorts`) plus the optional `ProxyBridge_GetEngineState` export (`0=STOPPED`, `1=STARTING`, `2=RUNNING`, `3=STOPPING`, `4=STOP_FAILED`) while preserving the existing `PB_APPLICATION_RULE` and `PB_APPLICATION_STATS` (`Counters`) layouts.
-- **Note for CI / Fresh Clones**: `suhli/ProxyBridge` `verge-integration` commit `e9a9c6e` must be pushed to `origin` before remote CI runs `git submodule update --init`.
+- **Note for CI / Fresh Clones**: `suhli/ProxyBridge` `verge-integration` commit `2cd8996` must be pushed to `origin` before remote CI runs `git submodule update --init`.
 
 ## 2. Rust FFI Lifecycle State Machine (`engine.rs`, `transport.rs`, `mod.rs`)
 
