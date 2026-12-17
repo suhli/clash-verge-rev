@@ -1,0 +1,555 @@
+name: Multi-Platform Release Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: 'Target platform to build'
+        required: true
+        type: choice
+        default: 'macos-arm64'
+        options:
+          - 'macos-arm64'
+          - 'macos-x64'
+          - 'macos-both'
+          - 'windows-x64'
+          - 'linux-x64'
+      ref:
+        description: 'Branch, tag, or commit SHA to build (empty: mac-proxybridge for macOS, current branch otherwise)'
+        required: false
+        type: string
+        default: ''
+      tag:
+        description: 'Release tag (e.g. v2.6.0-clash-bundled; leave empty to use v<version><tag_suffix>)'
+        required: false
+        type: string
+        default: ''
+      tag_suffix:
+        description: 'Tag suffix when tag is empty (e.g. -clash-bundled)'
+        required: false
+        type: string
+        default: '-clash-bundled'
+      include_portable:
+        description: 'Windows only: also package and attach Portable ZIP'
+        required: false
+        type: boolean
+        default: true
+      prerelease:
+        description: 'Mark GitHub Release as pre-release (when creating a new release)'
+        required: false
+        type: boolean
+        default: false
+      draft:
+        description: 'Create GitHub Release as draft (when creating a new release)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: short
+  HUSKY: 0
+
+concurrency:
+  group: '${{ github.workflow }} - ${{ inputs.platform }} - ${{ inputs.ref || github.ref_name }}'
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    name: Resolve Build Target and Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      target_ref: ${{ steps.meta.outputs.target_ref }}
+      target_sha: ${{ steps.meta.outputs.target_sha }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      rust_version: ${{ steps.meta.outputs.rust_version }}
+      node_version: ${{ steps.meta.outputs.node_version }}
+      has_win_proxybridge: ${{ steps.meta.outputs.has_win_proxybridge }}
+      has_mac_proxybridge: ${{ steps.meta.outputs.has_mac_proxybridge }}
+      macos_targets: ${{ steps.meta.outputs.macos_targets }}
+    steps:
+      - name: Checkout target ref
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || (startsWith(inputs.platform, 'macos-') && 'mac-proxybridge' || github.ref_name) }}
+          submodules: false
+
+      - name: Resolve metadata and toolchain versions
+        id: meta
+        env:
+          INPUT_PLATFORM: ${{ inputs.platform }}
+          INPUT_REF: ${{ inputs.ref }}
+          DEFAULT_BRANCH: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_TAG_SUFFIX: ${{ inputs.tag_suffix }}
+        run: |
+          set -euo pipefail
+
+          target_ref="${INPUT_REF}"
+          if [ -z "$target_ref" ]; then
+            if [[ "$INPUT_PLATFORM" == macos-* ]]; then
+              target_ref="mac-proxybridge"
+            else
+              target_ref="$DEFAULT_BRANCH"
+            fi
+          fi
+          target_sha="$(git rev-parse HEAD)"
+
+          tag="$(printf '%s' "$INPUT_TAG" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          if [ -z "$tag" ]; then
+            version="$(node -p "JSON.parse(require('fs').readFileSync('package.json','utf8')).version")"
+            suffix="$(printf '%s' "$INPUT_TAG_SUFFIX" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+            if [ -n "$suffix" ] && [[ "$suffix" != -* ]]; then
+              suffix="-$suffix"
+            fi
+            tag="v${version}${suffix}"
+          fi
+
+          if printf '%s' "$tag" | grep -qE '[/\\:*?"<>|[:space:]]'; then
+            echo "Release tag '$tag' contains invalid filename or whitespace characters." >&2
+            exit 1
+          fi
+          git check-ref-format "refs/tags/$tag"
+
+          rust_version=""
+          if [ -f rust-toolchain.toml ]; then
+            rust_version="$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n 1)"
+          fi
+          if [ -z "$rust_version" ] && [ -f .tool-versions ]; then
+            rust_version="$(awk '$1 == "rust" { print $2; exit }' .tool-versions)"
+          fi
+          rust_version="${rust_version:-1.100.1}"
+
+          node_version=""
+          if [ -f .tool-versions ]; then
+            node_version="$(awk '$1 == "nodejs" { print $2; exit }' .tool-versions)"
+          fi
+          node_version="${node_version:-26.15.0}"
+
+          has_win_proxybridge="false"
+          if grep -qE '^[[:space:]]*proxybridge-bundled[[:space:]]*=' src-tauri/Cargo.toml; then
+            has_win_proxybridge="true"
+          fi
+
+          has_mac_proxybridge="false"
+          if grep -qE '^[[:space:]]*proxybridge-macos[[:space:]]*=' src-tauri/Cargo.toml; then
+            has_mac_proxybridge="true"
+          fi
+
+          case "$INPUT_PLATFORM" in
+            macos-arm64) macos_targets='["aarch64-apple-darwin"]' ;;
+            macos-x64)   macos_targets='["x86_64-apple-darwin"]' ;;
+            macos-both)  macos_targets='["aarch64-apple-darwin","x86_64-apple-darwin"]' ;;
+            *)           macos_targets='[]' ;;
+          esac
+
+          {
+            echo "target_ref=$target_ref"
+            echo "target_sha=$target_sha"
+            echo "release_tag=$tag"
+            echo "rust_version=$rust_version"
+            echo "node_version=$node_version"
+            echo "has_win_proxybridge=$has_win_proxybridge"
+            echo "has_mac_proxybridge=$has_mac_proxybridge"
+            echo "macos_targets=$macos_targets"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved build: platform=$INPUT_PLATFORM ref=$target_ref sha=$target_sha tag=$tag rust=$rust_version node=$node_version win_pb=$has_win_proxybridge mac_pb=$has_mac_proxybridge"
+
+  build-windows:
+    name: Build Windows (x86_64-pc-windows-msvc)
+    needs: prepare
+    if: ${{ inputs.platform == 'windows-x64' }}
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout resolved commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.target_sha }}
+          submodules: false
+
+      - name: Checkout ProxyBridge submodule
+        if: ${{ needs.prepare.outputs.has_win_proxybridge == 'true' }}
+        env:
+          SUBMODULE_TOKEN: ${{ secrets.SUBMODULE_TOKEN }}
+        run: |
+          if ($env:SUBMODULE_TOKEN) {
+            git config --global "url.https://x-access-token:$($env:SUBMODULE_TOKEN)@github.com/.insteadOf" "git@github.com:"
+          } else {
+            git config --global "url.https://github.com/.insteadOf" "git@github.com:"
+          }
+          git submodule sync --recursive
+          git submodule update --init --recursive
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.prepare.outputs.rust_version }}
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: 'v1-rust-multiplatform-win'
+          key: 'rust-win-x64-${{ needs.prepare.outputs.rust_version }}-${{ needs.prepare.outputs.has_win_proxybridge }}'
+          workspaces: |
+            . -> target
+          cache-all-crates: true
+          cache-workspace-crates: true
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          run_install: false
+
+      - name: Install Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ needs.prepare.outputs.node_version }}
+          cache: 'pnpm'
+
+      - name: Install dependencies and run prebuild
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run prebuild x86_64-pc-windows-msvc
+
+      - name: Build ProxyBridge core and stage runtime files
+        if: ${{ needs.prepare.outputs.has_win_proxybridge == 'true' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          pwsh -NoProfile -File scripts/portable.ps1 -Target x86_64-pc-windows-msvc -CoreOnly
+          $dest = Join-Path $PWD 'src-tauri/resources/proxybridge'
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          Copy-Item -LiteralPath 'target/portable/proxybridge-msvc-x86_64-pc-windows-msvc/Release/ProxyBridgeCore.dll' -Destination $dest -Force
+          Copy-Item -LiteralPath 'target/portable/downloads/WinDivert-2.2.2-A/x64/WinDivert.dll' -Destination $dest -Force
+          Get-ChildItem -LiteralPath 'target/portable/downloads/WinDivert-2.2.2-A/x64' -Filter 'WinDivert*.sys' -File | Copy-Item -Destination $dest -Force
+          Get-ChildItem -LiteralPath $dest | Format-Table Name, Length
+
+      - name: Build Windows x64 NSIS setup
+        env:
+          NODE_OPTIONS: '--max_old_space_size=4096'
+          HAS_WIN_PROXYBRIDGE: ${{ needs.prepare.outputs.has_win_proxybridge }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force -Path target | Out-Null
+          '{"bundle":{"createUpdaterArtifacts":false}}' | Set-Content -LiteralPath 'target/tauri-windows-setup.json' -Encoding utf8NoBOM
+          $tauriArgs = @('tauri', 'build', '--target', 'x86_64-pc-windows-msvc', '-b', 'nsis', '--config', 'target/tauri-windows-setup.json')
+          if ($env:HAS_WIN_PROXYBRIDGE -eq 'true') {
+            $env:VITE_PROXYBRIDGE_BUNDLED = '1'
+            $tauriArgs += @('--features', 'proxybridge-bundled')
+          }
+          $tauriArgs += @('--', '--locked')
+          pnpm @tauriArgs
+
+      - name: Stage Windows release assets
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          INCLUDE_PORTABLE: ${{ inputs.include_portable }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $tag = $env:RELEASE_TAG
+          $outDir = Join-Path $PWD 'target/release-assets'
+          if (Test-Path -LiteralPath $outDir) { Remove-Item -LiteralPath $outDir -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $setupFiles = @(Get-ChildItem -LiteralPath 'target/x86_64-pc-windows-msvc/release/bundle/nsis' -Filter '*-setup.exe' -File)
+          if ($setupFiles.Count -ne 1) {
+            throw "Expected 1 NSIS setup executable, found $($setupFiles.Count)."
+          }
+          Copy-Item -LiteralPath $setupFiles[0].FullName -Destination (Join-Path $outDir "Clash.Verge_${tag}_x64-setup.exe") -Force
+
+          if ($env:INCLUDE_PORTABLE -eq 'true') {
+            $stage = Join-Path $PWD 'target/portable-artifact/Clash-Verge-x86_64-pc-windows-msvc'
+            $resources = Join-Path $stage 'resources'
+            $licenses = Join-Path $stage 'licenses'
+            if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+            New-Item -ItemType Directory -Force -Path $resources, $licenses | Out-Null
+            Copy-Item -LiteralPath 'target/x86_64-pc-windows-msvc/release/clash-verge.exe' -Destination $stage -Force
+            foreach ($name in @('verge-mihomo', 'verge-mihomo-alpha')) {
+              Copy-Item -LiteralPath "src-tauri/sidecar/$name-x86_64-pc-windows-msvc.exe" -Destination "$stage/$name.exe" -Force
+            }
+            Copy-Item -Path 'src-tauri/resources/*' -Destination $resources -Recurse -Force
+            Copy-Item -LiteralPath 'LICENSE' -Destination "$licenses/Clash-Verge-Rev.txt" -Force
+            if (Test-Path -LiteralPath 'third-party/ProxyBridge/LICENSE') {
+              Copy-Item -LiteralPath 'third-party/ProxyBridge/LICENSE' -Destination "$licenses/ProxyBridge.txt" -Force
+            }
+            if (Test-Path -LiteralPath 'target/portable/downloads/WinDivert-2.2.2-A/LICENSE') {
+              Copy-Item -LiteralPath 'target/portable/downloads/WinDivert-2.2.2-A/LICENSE' -Destination "$licenses/WinDivert.txt" -Force
+            }
+            Compress-Archive -Path "$stage/*" -DestinationPath (Join-Path $outDir "Clash.Verge_${tag}_x64-portable.zip") -Force
+          }
+
+          Get-ChildItem -LiteralPath $outDir | Format-Table Name, Length
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-assets-windows-x64
+          path: target/release-assets/*
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS (${{ matrix.target }})
+    needs: prepare
+    if: ${{ startsWith(inputs.platform, 'macos-') }}
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.prepare.outputs.macos_targets) }}
+    steps:
+      - name: Checkout resolved commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.target_sha }}
+          submodules: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.prepare.outputs.rust_version }}
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: 'v1-rust-multiplatform-macos'
+          key: 'rust-macos-${{ matrix.target }}-${{ needs.prepare.outputs.rust_version }}-${{ needs.prepare.outputs.has_mac_proxybridge }}'
+          workspaces: |
+            . -> target
+          cache-all-crates: true
+          cache-workspace-crates: true
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          run_install: false
+
+      - name: Install Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ needs.prepare.outputs.node_version }}
+          cache: 'pnpm'
+
+      - name: Install dependencies and run prebuild
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run prebuild ${{ matrix.target }}
+
+      - name: Build macOS DMG
+        env:
+          NODE_OPTIONS: '--max_old_space_size=4096'
+          HAS_MAC_PROXYBRIDGE: ${{ needs.prepare.outputs.has_mac_proxybridge }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p target
+          printf '%s\n' '{"bundle":{"createUpdaterArtifacts":false}}' > target/tauri-macos-release.json
+          if [ "$HAS_MAC_PROXYBRIDGE" = "true" ]; then
+            export VITE_MACOS_PROXYBRIDGE=1
+            pnpm tauri build --target "$TARGET" -b dmg --features proxybridge-macos --config target/tauri-macos-release.json -- --locked
+          else
+            pnpm tauri build --target "$TARGET" -b dmg --config target/tauri-macos-release.json -- --locked
+          fi
+
+      - name: Stage macOS release assets
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          rm -rf target/release-assets
+          mkdir -p target/release-assets
+          case "$TARGET" in
+            aarch64-apple-darwin) arch_label="aarch64" ;;
+            x86_64-apple-darwin)  arch_label="x64" ;;
+            *)                    arch_label="$TARGET" ;;
+          esac
+          shopt -s nullglob
+          dmgs=(target/"$TARGET"/release/bundle/dmg/*.dmg)
+          if [ "${#dmgs[@]}" -ne 1 ]; then
+            echo "Expected 1 DMG file for $TARGET, found ${#dmgs[@]}." >&2
+            exit 1
+          fi
+          cp -f "${dmgs[0]}" "target/release-assets/Clash.Verge_${RELEASE_TAG}_${arch_label}.dmg"
+          ls -lh target/release-assets
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-assets-macos-${{ matrix.target }}
+          path: target/release-assets/*
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux (x86_64-unknown-linux-gnu)
+    needs: prepare
+    if: ${{ inputs.platform == 'linux-x64' }}
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout resolved commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.target_sha }}
+          submodules: false
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxslt1.1 libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.prepare.outputs.rust_version }}
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: 'v1-rust-multiplatform-linux'
+          key: 'rust-linux-x64-${{ needs.prepare.outputs.rust_version }}'
+          workspaces: |
+            . -> target
+          cache-all-crates: true
+          cache-workspace-crates: true
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          run_install: false
+
+      - name: Install Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ needs.prepare.outputs.node_version }}
+          cache: 'pnpm'
+
+      - name: Install dependencies and run prebuild
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run prebuild x86_64-unknown-linux-gnu
+
+      - name: Build Linux deb and rpm packages
+        env:
+          NODE_OPTIONS: '--max_old_space_size=4096'
+        run: |
+          set -euo pipefail
+          mkdir -p target
+          printf '%s\n' '{"bundle":{"createUpdaterArtifacts":false}}' > target/tauri-linux-release.json
+          pnpm tauri build --target x86_64-unknown-linux-gnu -b deb,rpm --config target/tauri-linux-release.json -- --locked
+
+      - name: Stage Linux release assets
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          rm -rf target/release-assets
+          mkdir -p target/release-assets
+          shopt -s nullglob
+          debs=(target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb)
+          rpms=(target/x86_64-unknown-linux-gnu/release/bundle/rpm/*.rpm)
+          if [ "${#debs[@]}" -gt 0 ]; then
+            cp -f "${debs[0]}" "target/release-assets/Clash.Verge_${RELEASE_TAG}_amd64.deb"
+          fi
+          if [ "${#rpms[@]}" -gt 0 ]; then
+            cp -f "${rpms[0]}" "target/release-assets/Clash.Verge_${RELEASE_TAG}_x86_64.rpm"
+          fi
+          if [ -z "$(ls -A target/release-assets)" ]; then
+            echo "No Linux packages were produced." >&2
+            exit 1
+          fi
+          ls -lh target/release-assets
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-assets-linux-x64
+          path: target/release-assets/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish to GitHub Release
+    needs: [prepare, build-windows, build-macos, build-linux]
+    if: >-
+      ${{ always() &&
+          needs.prepare.result == 'success' &&
+          (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped') &&
+          (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped') &&
+          (needs.build-linux.result == 'success' || needs.build-linux.result == 'skipped') &&
+          (needs.build-windows.result == 'success' || needs.build-macos.result == 'success' || needs.build-linux.result == 'success') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built release assets
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-assets-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate checksums and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ inputs.platform }}
+          TARGET_REF: ${{ needs.prepare.outputs.target_ref }}
+          TARGET_SHA: ${{ needs.prepare.outputs.target_sha }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          IS_PRERELEASE: ${{ inputs.prerelease }}
+          IS_DRAFT: ${{ inputs.draft }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          files=(release-assets/*)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No release assets downloaded." >&2
+            exit 1
+          fi
+
+          checksum_file="release-assets/SHA256SUMS-${PLATFORM}.txt"
+          (cd release-assets && sha256sum -- * > "../$(basename "$checksum_file")")
+          mv "$(basename "$checksum_file")" "$checksum_file"
+          upload_files=(release-assets/*)
+
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json tagName >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${upload_files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            create_args=(
+              release create "$RELEASE_TAG"
+              "${upload_files[@]}"
+              --repo "$GITHUB_REPOSITORY"
+              --target "$TARGET_SHA"
+              --title "$RELEASE_TAG"
+              --generate-notes
+            )
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              create_args+=(--prerelease)
+            fi
+            if [ "$IS_DRAFT" = "true" ]; then
+              create_args+=(--draft)
+            fi
+            gh "${create_args[@]}"
+          fi
+
+          {
+            echo "### Published Release Assets"
+            echo "- **Release Tag**: \`${RELEASE_TAG}\`"
+            echo "- **Platform**: \`${PLATFORM}\`"
+            echo "- **Source Ref**: \`${TARGET_REF}\` (\`${TARGET_SHA}\`)"
+            echo "- **Files**:"
+            for f in "${upload_files[@]}"; do
+              echo "  - \`$(basename "$f")\`"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
