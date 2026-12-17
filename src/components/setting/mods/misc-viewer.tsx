@@ -14,6 +14,7 @@ import { useTranslation } from 'react-i18next'
 import { BaseDialog, DialogRef, Switch, TooltipIcon } from '@/components/base'
 import { useVerge } from '@/hooks/use-verge'
 import { showNotice } from '@/services/notice-service'
+import { isAppUpdaterDisabled } from '@/services/update'
 
 import { useSettingDialog } from '../settings-search-context'
 
@@ -51,6 +52,7 @@ const buildInitialValues = (verge?: IVergeConfig | null) => ({
 export const MiscViewer = forwardRef<DialogRef>((props, ref) => {
   const { t } = useTranslation()
   const { verge, patchVerge } = useVerge()
+  const updaterDisabled = isAppUpdaterDisabled()
 
   const autoLogCleanOptions = useMemo(
     () => [
@@ -105,7 +107,9 @@ export const MiscViewer = forwardRef<DialogRef>((props, ref) => {
         app_log_max_count: values.appLogMaxCount,
         auto_close_connection: values.autoCloseConnection,
         auto_switch_selector_group: values.autoSwitchSelectorGroup,
-        auto_check_update: values.autoCheckUpdate,
+        ...(!updaterDisabled
+          ? { auto_check_update: values.autoCheckUpdate }
+          : {}),
         enable_builtin_enhanced: values.enableBuiltinEnhanced,
         proxy_layout_column: values.proxyLayoutColumn,
         enable_auto_delay_detection: values.enableAutoDelayDetection,
@@ -274,21 +278,23 @@ export const MiscViewer = forwardRef<DialogRef>((props, ref) => {
           />
         </ListItem>
 
-        <ListItem
-          data-setting-target="settings.modals.misc.fields.autoCheckUpdate"
-          sx={{ padding: '5px 2px' }}
-        >
-          <ListItemText
-            primary={t('settings.modals.misc.fields.autoCheckUpdate')}
-          />
-          <Switch
-            edge="end"
-            checked={values.autoCheckUpdate}
-            onChange={(_, c) =>
-              setValues((v) => ({ ...v, autoCheckUpdate: c }))
-            }
-          />
-        </ListItem>
+        {!updaterDisabled && (
+          <ListItem
+            data-setting-target="settings.modals.misc.fields.autoCheckUpdate"
+            sx={{ padding: '5px 2px' }}
+          >
+            <ListItemText
+              primary={t('settings.modals.misc.fields.autoCheckUpdate')}
+            />
+            <Switch
+              edge="end"
+              checked={values.autoCheckUpdate}
+              onChange={(_, c) =>
+                setValues((v) => ({ ...v, autoCheckUpdate: c }))
+              }
+            />
+          </ListItem>
+        )}
 
         <ListItem
           data-setting-target="settings.modals.misc.fields.enableBuiltinEnhanced"

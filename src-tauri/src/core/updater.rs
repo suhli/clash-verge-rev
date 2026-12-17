@@ -1,22 +1,43 @@
-use crate::{config::Config, singleton, utils::dirs};
-use anyhow::{Context as _, Result};
+#[cfg(not(feature = "proxybridge-bundled"))]
+use crate::config::Config;
+use crate::{singleton, utils::dirs};
+#[cfg(not(feature = "proxybridge-bundled"))]
+use anyhow::Context as _;
+use anyhow::Result;
 use clash_verge_logging::{Type, logging};
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
+#[cfg(not(feature = "proxybridge-bundled"))]
+use serde::Deserialize;
+use serde::Serialize;
+use std::path::PathBuf;
+#[cfg(not(feature = "proxybridge-bundled"))]
 use std::{
-    path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
+#[cfg(not(feature = "proxybridge-bundled"))]
 use tauri_plugin_updater::{Update, UpdaterExt as _};
 use tokio_util::sync::CancellationToken;
+
+pub const APP_UPDATER_DISABLED: bool = cfg!(feature = "proxybridge-bundled");
+const APP_UPDATER_DISABLED_ERROR: &str = "Official Clash Verge Rev app updates are disabled in ProxyBridge builds";
+
+fn ensure_app_updater_enabled() -> Result<()> {
+    anyhow::ensure!(!APP_UPDATER_DISABLED, "{APP_UPDATER_DISABLED_ERROR}");
+    Ok(())
+}
 
 pub struct SilentUpdater {
     manual_cancel: Mutex<Option<CancellationToken>>,
     background_cancel: Mutex<Option<CancellationToken>>,
+    #[cfg(not(feature = "proxybridge-bundled"))]
     download_lock: tokio::sync::Mutex<()>,
 }
 
+#[cfg_attr(
+    feature = "proxybridge-bundled",
+    allow(dead_code, reason = "kept for cross-feature specta IPC contract parity")
+)]
 #[derive(Serialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum InstallUpdateOutcome {
@@ -32,14 +53,27 @@ impl SilentUpdater {
         Self {
             manual_cancel: Mutex::new(None),
             background_cancel: Mutex::new(None),
+            #[cfg(not(feature = "proxybridge-bundled"))]
             download_lock: tokio::sync::Mutex::const_new(()),
         }
     }
 }
 
+#[cfg(not(feature = "proxybridge-bundled"))]
 #[derive(Serialize, Deserialize)]
 struct UpdateCacheMeta {
     version: String,
+}
+
+async fn clear_cache_dir(cache_dir: PathBuf) {
+    if cache_dir.exists() {
+        let display = cache_dir.display().to_string();
+        match tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&cache_dir)).await {
+            Ok(Ok(())) => logging!(info, Type::System, "Update cache deleted"),
+            Ok(Err(e)) => logging!(warn, Type::System, "Failed to delete update cache {display}: {e}"),
+            Err(e) => logging!(warn, Type::System, "Failed to delete update cache {display}: {e}"),
+        }
+    }
 }
 
 impl SilentUpdater {
@@ -47,6 +81,13 @@ impl SilentUpdater {
         Ok(dirs::app_home_dir()?.join("update_cache"))
     }
 
+    async fn delete_cache() {
+        if let Ok(cache_dir) = Self::cache_dir() {
+            clear_cache_dir(cache_dir).await;
+        }
+    }
+
+    #[cfg(not(feature = "proxybridge-bundled"))]
     /// Writes the payload through a temp file so a crash leaves no partial `pending_update.bin`;
     /// installer-sized IO stays off the async runtime.
     async fn write_cache(bytes: Vec<u8>, version: &str) -> Result<()> {
@@ -80,6 +121,7 @@ impl SilentUpdater {
         .await?
     }
 
+    #[cfg(not(feature = "proxybridge-bundled"))]
     async fn read_cache_bytes() -> Result<Vec<u8>> {
         let bin_path = Self::cache_dir()?.join("pending_update.bin");
         tokio::task::spawn_blocking(move || {
@@ -88,25 +130,14 @@ impl SilentUpdater {
         .await?
     }
 
+    #[cfg(not(feature = "proxybridge-bundled"))]
     fn read_cache_meta() -> Result<UpdateCacheMeta> {
         let meta_path = Self::cache_dir()?.join("pending_update.json");
         let content = std::fs::read_to_string(meta_path)?;
         Ok(serde_json::from_str(&content)?)
     }
 
-    async fn delete_cache() {
-        if let Ok(cache_dir) = Self::cache_dir()
-            && cache_dir.exists()
-        {
-            let display = cache_dir.display().to_string();
-            match tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&cache_dir)).await {
-                Ok(Ok(())) => logging!(info, Type::System, "Update cache deleted"),
-                Ok(Err(e)) => logging!(warn, Type::System, "Failed to delete update cache {display}: {e}"),
-                Err(e) => logging!(warn, Type::System, "Failed to delete update cache {display}: {e}"),
-            }
-        }
-    }
-
+    #[cfg(not(feature = "proxybridge-bundled"))]
     /// Returns the cached installer for `update`, deleting a cache that does not match it.
     async fn verified_cache(update: &Update) -> Option<Vec<u8>> {
         let meta = match Self::read_cache_meta() {
@@ -141,6 +172,7 @@ impl SilentUpdater {
     }
 }
 
+#[cfg(any(not(feature = "proxybridge-bundled"), test))]
 pub fn is_build_to_stable(current: &str, remote: &str) -> bool {
     let Some((base, build)) = current.trim_start_matches('v').split_once('+') else {
         return false;
@@ -148,8 +180,8 @@ pub fn is_build_to_stable(current: &str, remote: &str) -> bool {
     !build.is_empty() && !base.contains('-') && base == remote.trim_start_matches('v')
 }
 
-/// Maps UI language to one of the three NSIS translations, defaulting to English.
-#[cfg(target_os = "windows")]
+/// Maps UI language to one of the four NSIS translations, defaulting to English.
+#[cfg(all(target_os = "windows", not(feature = "proxybridge-bundled")))]
 fn nsis_language_id(app_language: &str) -> &'static str {
     match app_language {
         "zh" | "zhtw" => "2052", // SimpChinese
@@ -161,6 +193,10 @@ fn nsis_language_id(app_language: &str) -> &'static str {
 
 /// Same wire shape as the updater plugin's JS `DownloadEvent`, plus `Installing` when the
 /// install starts.
+#[cfg_attr(
+    feature = "proxybridge-bundled",
+    allow(dead_code, reason = "kept for cross-feature specta IPC contract parity")
+)]
 #[derive(Clone, Serialize, specta::Type)]
 #[serde(tag = "event", content = "data")]
 pub enum DownloadEvent {
@@ -176,16 +212,20 @@ pub enum DownloadEvent {
     Installing,
 }
 
+#[cfg(not(feature = "proxybridge-bundled"))]
 const MIRRORS: [&str; 2] = ["https://update.hwdns.net/", "https://gh-proxy.org/"];
 /// A source delivering less than this per window is dropped for the next one.
+#[cfg(not(feature = "proxybridge-bundled"))]
 const MIN_PROGRESS: u64 = 1024 * 1024;
+#[cfg(not(feature = "proxybridge-bundled"))]
 const PROGRESS_WINDOW: Duration = Duration::from_secs(30);
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", not(feature = "proxybridge-bundled")))]
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(30);
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), not(feature = "proxybridge-bundled")))]
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The manifest's URL, then the other mirror, then GitHub itself.
+#[cfg(not(feature = "proxybridge-bundled"))]
 fn download_sources(url: &tauri::Url) -> Vec<tauri::Url> {
     let origin = MIRRORS
         .iter()
@@ -207,6 +247,7 @@ fn download_sources(url: &tauri::Url) -> Vec<tauri::Url> {
 
 /// Tries every source with a throughput floor, then again stopping only on a stall, so a link
 /// that is slow everywhere still finishes.
+#[cfg(not(feature = "proxybridge-bundled"))]
 async fn download(update: &Update, on_event: impl Fn(DownloadEvent) + Sync) -> Result<Vec<u8>> {
     let sources = download_sources(&update.download_url);
     let mut last_error = None;
@@ -228,6 +269,7 @@ async fn download(update: &Update, on_event: impl Fn(DownloadEvent) + Sync) -> R
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no update download source")))
 }
 
+#[cfg(not(feature = "proxybridge-bundled"))]
 async fn download_from(
     update: &Update,
     url: &tauri::Url,
@@ -263,6 +305,7 @@ async fn download_from(
 }
 
 impl SilentUpdater {
+    #[cfg(not(feature = "proxybridge-bundled"))]
     /// Checks the server; Windows receives `/LANG` to suppress the NSIS language dialog,
     /// see `packages/windows/installer.nsi`.
     async fn check(app_handle: &tauri::AppHandle) -> Result<Option<Update>> {
@@ -276,6 +319,7 @@ impl SilentUpdater {
         Ok(updater_builder.build()?.check().await?)
     }
 
+    #[cfg(not(feature = "proxybridge-bundled"))]
     /// Installs verified bytes, dropping the cache first so a failure leaves nothing to
     /// re-trigger. A timeout abandons the await, not the detached install task; a successful
     /// Windows install exits the process inside the plugin (#2558).
@@ -298,33 +342,46 @@ impl SilentUpdater {
         version: &str,
         on_event: impl Fn(DownloadEvent) + Sync,
     ) -> Result<InstallUpdateOutcome> {
-        let cancel = CancellationToken::new();
+        #[cfg(feature = "proxybridge-bundled")]
         {
-            let mut slot = self.manual_cancel.lock();
-            anyhow::ensure!(slot.is_none(), "an update install is already in progress");
-            *slot = Some(cancel.clone());
+            let _ = (app_handle, version, on_event);
+            Self::delete_cache().await;
+            ensure_app_updater_enabled()?;
+            Ok(InstallUpdateOutcome::Cancelled)
         }
-        let prepared = tokio::select! {
-            prepared = self.prepare_install(app_handle, version, &on_event) => Some(prepared),
-            () = cancel.cancelled() => None,
-        };
-        // `cancel_download` cancels under the lock, so once the token is taken back its state is
-        // final; a cancel during the last synchronous poll of `prepare_install` still wins.
-        self.manual_cancel.lock().take();
-        let Some(prepared) = prepared.filter(|_| !cancel.is_cancelled()).transpose()? else {
-            logging!(info, Type::System, "Update v{version} cancelled");
-            return Ok(InstallUpdateOutcome::Cancelled);
-        };
-        let Some((update, bytes)) = prepared else {
-            return Ok(InstallUpdateOutcome::UpdateChanged);
-        };
 
-        logging!(info, Type::System, "Installing update v{version}...");
-        on_event(DownloadEvent::Installing);
-        Self::install(update, bytes).await?;
-        Ok(InstallUpdateOutcome::Installed)
+        #[cfg(not(feature = "proxybridge-bundled"))]
+        {
+            ensure_app_updater_enabled()?;
+            let cancel = CancellationToken::new();
+            {
+                let mut slot = self.manual_cancel.lock();
+                anyhow::ensure!(slot.is_none(), "an update install is already in progress");
+                *slot = Some(cancel.clone());
+            }
+            let prepared = tokio::select! {
+                prepared = self.prepare_install(app_handle, version, &on_event) => Some(prepared),
+                () = cancel.cancelled() => None,
+            };
+            // `cancel_download` cancels under the lock, so once the token is taken back its state is
+            // final; a cancel during the last synchronous poll of `prepare_install` still wins.
+            self.manual_cancel.lock().take();
+            let Some(prepared) = prepared.filter(|_| !cancel.is_cancelled()).transpose()? else {
+                logging!(info, Type::System, "Update v{version} cancelled");
+                return Ok(InstallUpdateOutcome::Cancelled);
+            };
+            let Some((update, bytes)) = prepared else {
+                return Ok(InstallUpdateOutcome::UpdateChanged);
+            };
+
+            logging!(info, Type::System, "Installing update v{version}...");
+            on_event(DownloadEvent::Installing);
+            Self::install(update, bytes).await?;
+            Ok(InstallUpdateOutcome::Installed)
+        }
     }
 
+    #[cfg(not(feature = "proxybridge-bundled"))]
     async fn prepare_install(
         &self,
         app_handle: &tauri::AppHandle,
@@ -362,6 +419,7 @@ impl SilentUpdater {
     }
 }
 
+#[cfg(not(feature = "proxybridge-bundled"))]
 impl SilentUpdater {
     async fn check_and_download(&self, app_handle: &tauri::AppHandle) -> Result<()> {
         // Registered before reading the switch, so `discard_pending` either cancels it or ran first.
@@ -456,8 +514,9 @@ impl SilentUpdater {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, reason = "tests assert by panicking")]
 mod tests {
-    use super::is_build_to_stable;
+    use super::{APP_UPDATER_DISABLED, clear_cache_dir, ensure_app_updater_enabled, is_build_to_stable};
 
     #[test]
     fn is_build_to_stable_matches_build_metadata_to_the_same_base() {
@@ -465,5 +524,29 @@ mod tests {
         assert!(!is_build_to_stable("2.4.3+5", "2.4.4"));
         assert!(!is_build_to_stable("2.4.3", "2.4.3"));
         assert!(!is_build_to_stable("2.4.3-beta+5", "2.4.3"));
+    }
+
+    #[test]
+    fn app_updater_gate_matches_proxybridge_feature() {
+        assert_eq!(APP_UPDATER_DISABLED, cfg!(feature = "proxybridge-bundled"));
+        let result = ensure_app_updater_enabled();
+        if cfg!(feature = "proxybridge-bundled") {
+            let err = result.expect_err("app updater must be blocked in proxybridge-bundled builds");
+            assert!(err.to_string().contains("ProxyBridge"), "{err:#}");
+        } else {
+            result.expect("app updater must remain enabled in upstream builds");
+        }
+    }
+
+    #[tokio::test]
+    async fn clear_cache_dir_removes_stale_official_update_cache() {
+        let dir = std::env::temp_dir().join(format!("clash-verge-updater-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp cache dir");
+        std::fs::write(dir.join("pending_update.bin"), b"official-installer").expect("write fake bin");
+        std::fs::write(dir.join("pending_update.json"), r#"{"version":"2.6.1"}"#).expect("write fake meta");
+
+        clear_cache_dir(dir.clone()).await;
+        assert!(!dir.exists(), "cached official update directory should be deleted");
     }
 }

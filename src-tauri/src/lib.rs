@@ -51,15 +51,22 @@ mod app_init {
         #[allow(unused_mut)]
         let mut builder = builder
             .plugin(tauri_plugin_clash_verge_sysinfo::init())
-            .plugin(tauri_plugin_notification::init())
-            .plugin(
+            .plugin(tauri_plugin_notification::init());
+
+        // Official Clash Verge Rev updater targets upstream releases without ProxyBridge.
+        #[cfg(not(feature = "proxybridge-bundled"))]
+        {
+            builder = builder.plugin(
                 tauri_plugin_updater::Builder::new()
                     .default_version_comparator(|current, release| {
                         release.version > current
                             || core::updater::is_build_to_stable(&current.to_string(), &release.version.to_string())
                     })
                     .build(),
-            )
+            );
+        }
+
+        builder = builder
             .plugin(tauri_plugin_clipboard_manager::init())
             .plugin(tauri_plugin_global_shortcut::Builder::new().build())
             .plugin(tauri_plugin_fs::init())

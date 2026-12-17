@@ -1,5 +1,5 @@
 import { fetchCacheData, setCacheData, useQuery } from '@/services/query-client'
-import { checkForUpdate } from '@/services/update'
+import { checkForUpdate, isAppUpdaterDisabled } from '@/services/update'
 
 import { useVerge } from './use-verge'
 
@@ -22,10 +22,12 @@ export const updateLastCheckTime = (timestamp?: number): number => {
 export const useUpdate = (enabled: boolean = true) => {
   const { verge } = useVerge()
   const { auto_check_update } = verge || {}
+  const updaterDisabled = isAppUpdaterDisabled()
 
-  const shouldCheck = enabled && auto_check_update !== false
+  const shouldCheck = !updaterDisabled && enabled && auto_check_update !== false
 
   const fetchUpdate = async () => {
+    if (updaterDisabled) return null
     const result = await checkForUpdate()
     updateLastCheckTime()
     return result
@@ -43,6 +45,7 @@ export const useUpdate = (enabled: boolean = true) => {
   })
 
   const checkUpdate = async () => {
+    if (updaterDisabled) return { data: null }
     const data = await fetchCacheData(['checkUpdate'], fetchUpdate)
     return { data }
   }
