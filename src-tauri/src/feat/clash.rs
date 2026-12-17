@@ -31,17 +31,59 @@ pub async fn restart_clash_core() {
 
 pub async fn restart_app() {
     logging!(debug, Type::System, "启动重启应用流程");
+    #[cfg(all(windows, feature = "proxybridge-bundled"))]
+    {
+        handle::Handle::global().set_is_exiting();
+        let proxy_shutdown = crate::application_proxy::shutdown().await;
+        if !proxy_shutdown.is_process_confirmed_exited() {
+            let detail = proxy_shutdown.describe();
+            logging!(
+                warn,
+                Type::System,
+                "Application proxy helper did not exit cleanly; cancelling restart: {detail}"
+            );
+            handle::Handle::global().clear_is_exiting();
+            crate::application_proxy::resume_after_cancelled_exit();
+            handle::Handle::notice(NoticeStatus::AppRestartCoreStopFailed, detail);
+            return;
+        }
+    }
+
     let cleanup_result = run_exit_cleanup_flow(NoticeStatus::AppRestartCoreStopFailed).await;
 
     if !cleanup_result.core_stopped {
         #[cfg(all(windows, feature = "proxybridge-bundled"))]
-        crate::application_proxy::start_monitor();
+        crate::application_proxy::resume_after_cancelled_exit();
         return;
     }
 
-    utils::server::shutdown_embedded_server();
     #[cfg(all(windows, feature = "proxybridge-bundled"))]
-    crate::application_proxy::shutdown().await;
+    {
+        let verify = crate::application_proxy::shutdown().await;
+        if !verify.is_process_confirmed_exited() {
+            let detail = verify.describe();
+            logging!(
+                warn,
+                Type::System,
+                "Application proxy helper remained active after core stop; recovering core and cancelling restart: {detail}"
+            );
+            handle::Handle::global().clear_is_exiting();
+            if let Err(err) = CoreManager::global().start_core().await {
+                logging!(
+                    error,
+                    Type::Core,
+                    "Failed to restore core after cancelled restart: {err:#}"
+                );
+            } else {
+                announce(Refresh::Clash);
+            }
+            crate::application_proxy::resume_after_cancelled_exit();
+            handle::Handle::notice(NoticeStatus::AppRestartCoreStopFailed, detail);
+            return;
+        }
+    }
+
+    utils::server::shutdown_embedded_server();
     let app_handle = handle::Handle::app_handle();
     app_handle.restart();
 }

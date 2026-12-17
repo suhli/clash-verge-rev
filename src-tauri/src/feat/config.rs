@@ -39,8 +39,8 @@ pub(super) async fn apply_verge_patch_locked(
     not_save_file: bool,
 ) -> Result<()> {
     #[cfg(all(windows, feature = "proxybridge-bundled"))]
-    if patch.enable_tun_mode == Some(true) && crate::application_proxy::tun_conflict().await {
-        anyhow::bail!("Turn off application proxy before enabling TUN");
+    if patch.enable_tun_mode == Some(true) {
+        crate::application_proxy::ensure_no_tun_conflict().await?;
     }
     super::executor::apply(
         _config_write,

@@ -21,12 +21,13 @@ use tokio::{
     net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions},
     time::timeout,
 };
+use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::{
-    Foundation::{HANDLE, LocalFree, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Foundation::{ERROR_FILE_NOT_FOUND, HANDLE, LocalFree, WAIT_ABANDONED, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT},
     Security::{Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW, SECURITY_ATTRIBUTES},
     System::{
         Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId},
-        Threading::{GetProcessId, TerminateProcess, WaitForSingleObject},
+        Threading::{CreateMutexW, GetProcessId, OpenMutexW, ReleaseMutex, TerminateProcess, WaitForSingleObject},
     },
     UI::{
         Shell::{SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
@@ -35,11 +36,19 @@ use windows_sys::Win32::{
 };
 
 const HELPER_ARGUMENT: &str = "--application-proxy-helper";
+const HELPER_MUTEX_NAME: &str = r"Local\ClashVerge-ApplicationProxy-Helper-Lock";
 const MAX_FRAME: usize = 8 * 1024 * 1024;
-const GRACEFUL_SHUTDOWN_MAX: Duration = Duration::from_secs(5);
-const EXIT_WAIT_MAX: Duration = Duration::from_secs(3);
+// Calibrated against ProxyBridge_Stop() in third-party/ProxyBridge/Windows/src/ProxyBridge.c:
+// WinDivert threads (8s), handshake drain (up to 35s), firewall thread (up to 20s), relay pool (6s).
+// Typical stops finish in <1s; 15s graceful + 4s exit + 1s fallback avoids false timeouts on busy relays
+// while keeping interactive shutdown bounded.
+const GRACEFUL_SHUTDOWN_MAX: Duration = Duration::from_secs(15);
+const EXIT_WAIT_MAX: Duration = Duration::from_secs(4);
 const FALLBACK_EXIT_WAIT_MAX: Duration = Duration::from_secs(1);
 const STARTUP_CLEANUP_WAIT: Duration = Duration::from_secs(2);
+const SYNCHRONIZE: u32 = 0x0010_0000;
+const MUTEX_MODIFY_STATE: u32 = 0x0001;
+const HELPER_MUTEX_ACQUIRE_WAIT_MS: u32 = 50;
 
 #[derive(Debug, Deserialize, Serialize)]
 enum Request {
@@ -75,6 +84,88 @@ impl ProxyEngine for Engine {
     fn stop(&mut self) -> Result<()> {
         Self::stop(self)
     }
+}
+
+/// Cross-process session mutex held by the active helper process until after `ProxyBridge_Stop()`
+/// finishes (and automatically released by the Windows kernel if the helper crashes).
+struct HelperInstanceGuard {
+    handle: OwnedHandle,
+}
+
+impl HelperInstanceGuard {
+    fn try_acquire(name: &str) -> Result<Option<Self>> {
+        let mut descriptor = ptr::null_mut();
+        // Grant full access to owner/SYSTEM/Administrators and SYNCHRONIZE | MUTEX_MODIFY_STATE
+        // to authenticated session users so an unelevated main process can probe an elevated helper.
+        let sddl = wide("D:P(A;;GA;;;OW)(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100001;;;AU)");
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut descriptor, ptr::null_mut())
+        } == 0
+        {
+            return Err(io::Error::last_os_error()).context("Creating the application proxy helper mutex ACL");
+        }
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        let wide_name = wide(name);
+        let raw = unsafe { CreateMutexW(&attributes, 0, wide_name.as_ptr()) };
+        let last_err = io::Error::last_os_error();
+        unsafe { LocalFree(descriptor) };
+        if raw.is_null() {
+            return Err(last_err).context("Creating the application proxy helper instance mutex");
+        }
+        // SAFETY: `raw` is a newly created or opened mutex handle owned by this function.
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        // Bounded wait avoids false contention with a microsecond `external_helper_alive()` probe.
+        let status = unsafe { WaitForSingleObject(handle.as_raw_handle() as HANDLE, HELPER_MUTEX_ACQUIRE_WAIT_MS) };
+        match status {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Some(Self { handle })),
+            WAIT_TIMEOUT => Ok(None),
+            WAIT_FAILED => Err(io::Error::last_os_error()).context("Acquiring the application proxy helper mutex"),
+            other => bail!("Unexpected WaitForSingleObject status {other} for helper mutex"),
+        }
+    }
+}
+
+impl Drop for HelperInstanceGuard {
+    fn drop(&mut self) {
+        let _ = unsafe { ReleaseMutex(self.handle.as_raw_handle() as HANDLE) };
+    }
+}
+
+fn is_named_helper_mutex_held(name: &str) -> bool {
+    let wide_name = wide(name);
+    let raw = unsafe { OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, 0, wide_name.as_ptr()) };
+    if raw.is_null() {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
+            return false;
+        }
+        // ACCESS_DENIED or unexpected error on an existing mutex: fail closed (assume held).
+        logging!(
+            warn,
+            Type::System,
+            "Could not open application proxy helper mutex for probing: {err}"
+        );
+        return true;
+    }
+    // SAFETY: `raw` is a valid mutex handle returned by `OpenMutexW`.
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let status = unsafe { WaitForSingleObject(handle.as_raw_handle() as HANDLE, 0) };
+    match status {
+        WAIT_OBJECT_0 | WAIT_ABANDONED => {
+            let _ = unsafe { ReleaseMutex(handle.as_raw_handle() as HANDLE) };
+            false
+        }
+        WAIT_TIMEOUT => true,
+        _ => true,
+    }
+}
+
+pub fn external_helper_alive() -> bool {
+    is_named_helper_mutex_held(HELPER_MUTEX_NAME)
 }
 
 #[derive(Clone, Debug)]
@@ -140,8 +231,19 @@ impl ChildProcess {
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum StopFailureKind {
+    CoreStopFailed,
+    IpcFailed,
+    ExitTimeout,
+}
+
+#[derive(Debug)]
 pub struct StopOutcome {
+    pub failure_kind: Option<StopFailureKind>,
     pub error: Option<anyhow::Error>,
+    pub process_exited: bool,
+    pub pid: Option<u32>,
     pub unexited_process: Option<ChildProcess>,
 }
 
@@ -219,8 +321,7 @@ fn launch(pid: u32, nonce: String) -> Result<ChildProcess> {
         "ShellExecuteExW did not return a helper process handle"
     );
     // Wrap immediately so the handle is always closed on any error path.
-    let raw = execution.hProcess;
-    let owned = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let owned = unsafe { OwnedHandle::from_raw_handle(execution.hProcess) };
     let child_pid = unsafe { GetProcessId(owned.as_raw_handle() as HANDLE) };
     ensure!(child_pid != 0, "Could not identify the application proxy helper");
     Ok(ChildProcess {
@@ -276,68 +377,127 @@ async fn finish_process_exit(
     }
 }
 
-async fn request_graceful_shutdown<P>(pipe: &mut P, budget: Duration) -> Result<()>
+enum GracefulShutdownResult {
+    Stopped,
+    CoreStopFailed(anyhow::Error),
+    IpcFailed(anyhow::Error),
+}
+
+async fn request_graceful_shutdown<P>(pipe: &mut P, budget: Duration) -> GracefulShutdownResult
 where
     P: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let reply = timeout(budget, async {
+    if budget.is_zero() {
+        return GracefulShutdownResult::IpcFailed(anyhow!(
+            "Shutdown budget exhausted before requesting graceful helper stop"
+        ));
+    }
+    let reply = match timeout(budget, async {
         write(pipe, &Request::Shutdown).await?;
         read::<Reply>(pipe).await
     })
     .await
-    .context("Timed out waiting for application proxy helper shutdown confirmation")??;
+    {
+        Ok(Ok(reply)) => reply,
+        Ok(Err(error)) => return GracefulShutdownResult::IpcFailed(error),
+        Err(_) => {
+            return GracefulShutdownResult::IpcFailed(anyhow!(
+                "Timed out waiting for application proxy helper shutdown confirmation"
+            ));
+        }
+    };
     match reply {
-        Reply::Stopped => Ok(()),
-        Reply::Error(error) => bail!("ProxyBridge stop failed: {error}"),
-        other => bail!("Unexpected application proxy shutdown response: {other:?}"),
+        Reply::Stopped => GracefulShutdownResult::Stopped,
+        Reply::Error(error) => GracefulShutdownResult::CoreStopFailed(anyhow!("ProxyBridge stop failed: {error}")),
+        other => {
+            GracefulShutdownResult::IpcFailed(anyhow!("Unexpected application proxy shutdown response: {other:?}"))
+        }
     }
 }
 
-fn split_shutdown_budgets(total: Duration) -> (Duration, Duration, Duration) {
-    let graceful = total.mul_f32(0.6).min(GRACEFUL_SHUTDOWN_MAX);
-    let remaining = total.saturating_sub(graceful);
-    let exit_wait = remaining.mul_f32(0.75).min(EXIT_WAIT_MAX);
-    let fallback_wait = remaining.saturating_sub(exit_wait).min(FALLBACK_EXIT_WAIT_MAX);
+fn split_shutdown_budgets(remaining: Duration) -> (Duration, Duration, Duration) {
+    let graceful = remaining.mul_f32(0.75).min(GRACEFUL_SHUTDOWN_MAX);
+    let after_graceful = remaining.saturating_sub(graceful);
+    let exit_wait = after_graceful.mul_f32(0.8).min(EXIT_WAIT_MAX);
+    let fallback_wait = after_graceful.saturating_sub(exit_wait).min(FALLBACK_EXIT_WAIT_MAX);
     (graceful, exit_wait, fallback_wait)
 }
 
-async fn stop_transport<P>(mut pipe: P, process: Option<ChildProcess>, total_budget: Duration) -> StopOutcome
+async fn stop_transport<P>(pipe: Option<P>, process: Option<ChildProcess>, deadline: Instant) -> StopOutcome
 where
     P: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let started = Instant::now();
-    let (graceful_budget, exit_cap, fallback_cap) = split_shutdown_budgets(total_budget);
-    let mut error = request_graceful_shutdown(&mut pipe, graceful_budget).await.err();
-    // Always close the pipe before waiting on process exit so a wedged/disconnected helper observes EOF.
-    drop(pipe);
+    let pid = process.as_ref().map(ChildProcess::pid);
+    let initial_remaining = deadline.saturating_duration_since(Instant::now());
+    let (graceful_budget, exit_cap, fallback_cap) = split_shutdown_budgets(initial_remaining);
+
+    let (mut failure_kind, mut error) = match pipe {
+        Some(mut pipe) => {
+            let outcome = request_graceful_shutdown(&mut pipe, graceful_budget).await;
+            // Always close the pipe before waiting on process exit so a wedged/disconnected helper observes EOF.
+            drop(pipe);
+            match outcome {
+                GracefulShutdownResult::Stopped => (None, None),
+                GracefulShutdownResult::CoreStopFailed(err) => (Some(StopFailureKind::CoreStopFailed), Some(err)),
+                GracefulShutdownResult::IpcFailed(err) => (Some(StopFailureKind::IpcFailed), Some(err)),
+            }
+        }
+        None => (
+            Some(StopFailureKind::IpcFailed),
+            Some(anyhow!(
+                "Application proxy control pipe was already closed after a prior IPC timeout or error"
+            )),
+        ),
+    };
 
     let Some(process) = process else {
         return StopOutcome {
+            failure_kind,
             error,
+            process_exited: true,
+            pid,
             unexited_process: None,
         };
     };
 
-    let remaining = total_budget.saturating_sub(started.elapsed());
+    let remaining = deadline.saturating_duration_since(Instant::now());
     let exit_budget = remaining.min(exit_cap);
     let fallback_budget = remaining.saturating_sub(exit_budget).min(fallback_cap);
     let (unexited_process, exit_error) = finish_process_exit(process, exit_budget, fallback_budget).await;
-    if error.is_none() {
-        error = exit_error;
+    let process_exited = unexited_process.is_none();
+    if let Some(exit_err) = exit_error
+        && error.is_none()
+    {
+        failure_kind = Some(StopFailureKind::ExitTimeout);
+        error = Some(exit_err);
     }
     StopOutcome {
+        failure_kind,
         error,
+        process_exited,
+        pid,
         unexited_process,
     }
 }
 
 pub struct Helper {
-    pipe: NamedPipeServer,
+    // Set to `None` immediately after any IPC timeout, cancel, or I/O error so a half-framed
+    // stream or stale late reply is never reused for subsequent commands.
+    pipe: Option<NamedPipeServer>,
     process: ChildProcess,
 }
 
 impl Helper {
-    pub async fn start() -> Result<Self, (anyhow::Error, Option<ChildProcess>)> {
+    pub async fn start(cancel: &CancellationToken) -> Result<Self, (anyhow::Error, Option<ChildProcess>)> {
+        if cancel.is_cancelled() {
+            return Err((anyhow!("Application proxy helper startup cancelled"), None));
+        }
+        if external_helper_alive() {
+            return Err((
+                anyhow!("A previous application proxy helper is still running; wait for it to exit and retry"),
+                None,
+            ));
+        }
         let mut bytes = [0; 16];
         if let Err(error) = getrandom::fill(&mut bytes) {
             return Err((anyhow!("{error}"), None));
@@ -353,62 +513,83 @@ impl Helper {
             Ok(pipe) => pipe,
             Err(error) => return Err((error, None)),
         };
-        let process = match tokio::task::spawn_blocking(move || launch(pid, nonce)).await {
-            Ok(Ok(process)) => process,
-            Ok(Err(error)) => return Err((error, None)),
-            Err(error) => return Err((anyhow!(error), None)),
+
+        let mut launch_task = tokio::task::spawn_blocking(move || launch(pid, nonce));
+        let launch_result = tokio::select! {
+            res = &mut launch_task => Some(res),
+            () = cancel.cancelled() => None,
         };
-        let handshake = async {
-            timeout(Duration::from_secs(15), pipe.connect())
-                .await
-                .context("Timed out waiting for application proxy helper connection")??;
-            let mut peer = 0;
-            ensure!(
-                unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle() as HANDLE, &mut peer) } != 0
-                    && peer == process.pid(),
-                "Unexpected application proxy pipe client"
-            );
-            ensure!(
-                matches!(
-                    timeout(Duration::from_secs(5), read::<Reply>(&mut pipe))
-                        .await
-                        .context("Timed out waiting for application proxy helper handshake")??,
-                    Reply::Ready
-                ),
-                "Unexpected application proxy handshake"
-            );
-            Ok::<(), anyhow::Error>(())
-        }
-        .await;
+        let process = match launch_result {
+            Some(Ok(Ok(process))) => process,
+            Some(Ok(Err(error))) => return Err((error, None)),
+            Some(Err(error)) => return Err((anyhow!(error), None)),
+            None => {
+                // Drop pipe first so if UAC is later accepted, the helper fails to open the pipe
+                // and exits immediately without touching ProxyBridge; also clean up its handle.
+                drop(pipe);
+                tokio::spawn(async move {
+                    if let Ok(Ok(process)) = launch_task.await {
+                        let _ = finish_process_exit(process, STARTUP_CLEANUP_WAIT, Duration::from_millis(500)).await;
+                    }
+                });
+                return Err((
+                    anyhow!("Application proxy helper startup cancelled while waiting for elevation"),
+                    None,
+                ));
+            }
+        };
+
+        let handshake = tokio::select! {
+            res = async {
+                timeout(Duration::from_secs(15), pipe.connect())
+                    .await
+                    .context("Timed out waiting for application proxy helper connection")??;
+                let mut peer = 0;
+                ensure!(
+                    unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle() as HANDLE, &mut peer) } != 0
+                        && peer == process.pid(),
+                    "Unexpected application proxy pipe client"
+                );
+                ensure!(
+                    matches!(
+                        timeout(Duration::from_secs(5), read::<Reply>(&mut pipe))
+                            .await
+                            .context("Timed out waiting for application proxy helper handshake")??,
+                        Reply::Ready
+                    ),
+                    "Unexpected application proxy handshake"
+                );
+                Ok::<(), anyhow::Error>(())
+            } => res,
+            () = cancel.cancelled() => Err(anyhow!("Application proxy helper handshake cancelled")),
+        };
         if let Err(error) = handshake {
             drop(pipe);
             let (unexited, _) = finish_process_exit(process, STARTUP_CLEANUP_WAIT, Duration::from_millis(500)).await;
             return Err((error, unexited));
         }
-        Ok(Self { pipe, process })
+        Ok(Self {
+            pipe: Some(pipe),
+            process,
+        })
     }
 
     pub fn has_exited(&self) -> bool {
         self.process.try_has_exited()
     }
 
-    async fn call(&mut self, request: Request, deadline: Duration) -> Result<Reply> {
-        let reply = timeout(deadline, async {
-            write(&mut self.pipe, &request).await?;
-            read(&mut self.pipe).await
-        })
-        .await
-        .context("Application proxy helper timed out")??;
-        match reply {
-            Reply::Error(error) => bail!("{error}"),
-            reply => Ok(reply),
-        }
+    pub const fn is_pipe_healthy(&self) -> bool {
+        self.pipe.is_some()
     }
 
-    pub async fn apply(&mut self, plan: Plan) -> Result<()> {
+    async fn call(&mut self, request: Request, deadline: Duration, cancel: &CancellationToken) -> Result<Reply> {
+        call_pipe(&mut self.pipe, request, deadline, cancel).await
+    }
+
+    pub async fn apply(&mut self, plan: Plan, cancel: &CancellationToken) -> Result<()> {
         ensure!(
             matches!(
-                self.call(Request::Apply(plan), Duration::from_secs(65)).await?,
+                self.call(Request::Apply(plan), Duration::from_secs(65), cancel).await?,
                 Reply::Applied
             ),
             "Unexpected application proxy response"
@@ -416,15 +597,56 @@ impl Helper {
         Ok(())
     }
 
-    pub async fn sample(&mut self) -> Result<Vec<(u32, Counters)>> {
-        match self.call(Request::Sample, Duration::from_secs(3)).await? {
+    pub async fn sample(&mut self, cancel: &CancellationToken) -> Result<Vec<(u32, Counters)>> {
+        self.sample_within(Duration::from_secs(3), cancel).await
+    }
+
+    pub async fn sample_within(
+        &mut self,
+        deadline: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<(u32, Counters)>> {
+        match self.call(Request::Sample, deadline, cancel).await? {
             Reply::Stats(stats) => Ok(stats),
             _ => bail!("Unexpected application proxy response"),
         }
     }
 
-    pub async fn stop(self, total_budget: Duration) -> StopOutcome {
-        stop_transport(self.pipe, Some(self.process), total_budget).await
+    pub async fn stop_until(self, deadline: Instant) -> StopOutcome {
+        stop_transport(self.pipe, Some(self.process), deadline).await
+    }
+}
+
+async fn call_pipe<P>(
+    pipe_slot: &mut Option<P>,
+    request: Request,
+    deadline: Duration,
+    cancel: &CancellationToken,
+) -> Result<Reply>
+where
+    P: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let Some(pipe) = pipe_slot.as_mut() else {
+        bail!("Application proxy control pipe is closed");
+    };
+    let io_result = tokio::select! {
+        res = timeout(deadline, async {
+            write(pipe, &request).await?;
+            read::<Reply>(pipe).await
+        }) => match res {
+            Ok(inner) => inner,
+            Err(_) => Err(anyhow!("Application proxy helper timed out")),
+        },
+        () = cancel.cancelled() => Err(anyhow!("Application proxy helper request cancelled")),
+    };
+    match io_result {
+        Ok(Reply::Error(error)) => bail!("{error}"),
+        Ok(reply) => Ok(reply),
+        Err(error) => {
+            // Poison and drop the pipe so no subsequent request can read stale/misframed bytes.
+            *pipe_slot = None;
+            Err(error)
+        }
     }
 }
 
@@ -483,6 +705,14 @@ async fn serve(pid: u32, nonce: &str) -> Result<()> {
         unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle() as HANDLE, &mut peer) } != 0 && peer == pid,
         "Unexpected application proxy pipe server"
     );
+    let Some(_instance_guard) = HelperInstanceGuard::try_acquire(HELPER_MUTEX_NAME)? else {
+        let _ = write(
+            &mut pipe,
+            &Reply::Error("Another application proxy helper is already running".into()),
+        )
+        .await;
+        bail!("Another application proxy helper is already running");
+    };
     let mut engine = Engine::default();
     serve_with_engine(&mut pipe, &mut engine).await
 }
@@ -619,8 +849,9 @@ mod tests {
 
         ensure!(matches!(read::<Reply>(&mut client).await?, Reply::Ready));
         let child = spawn_exiting_child();
-        let outcome = stop_transport(client, Some(child), Duration::from_secs(3)).await;
+        let outcome = stop_transport(Some(client), Some(child), Instant::now() + Duration::from_secs(3)).await;
         assert!(outcome.error.is_none(), "unexpected error: {:?}", outcome.error);
+        assert!(outcome.process_exited);
         assert!(outcome.unexited_process.is_none());
         assert!(stop_completed.load(Ordering::SeqCst));
         assert_eq!(stop_calls.load(Ordering::SeqCst), 1);
@@ -642,7 +873,8 @@ mod tests {
         let helper = tokio::spawn(async move { serve_with_engine(&mut server, &mut engine).await });
 
         ensure!(matches!(read::<Reply>(&mut client).await?, Reply::Ready));
-        let outcome = stop_transport(client, None, Duration::from_secs(2)).await;
+        let outcome = stop_transport(Some(client), None, Instant::now() + Duration::from_secs(2)).await;
+        assert_eq!(outcome.failure_kind, Some(StopFailureKind::CoreStopFailed));
         let error = outcome.error.expect("stop failure should propagate");
         assert!(error.to_string().contains("WinDivert handle busy"), "{error:#}");
         assert_eq!(stop_calls.load(Ordering::SeqCst), 1);
@@ -674,10 +906,107 @@ mod tests {
 
         // Hold `server` open without replying so graceful shutdown times out and triggers fallback.
         let _keep_open = server;
-        let outcome = stop_transport(client, Some(child.clone()), Duration::from_millis(500)).await;
+        let outcome = stop_transport(
+            Some(client),
+            Some(child.clone()),
+            Instant::now() + Duration::from_millis(500),
+        )
+        .await;
+        assert_eq!(outcome.failure_kind, Some(StopFailureKind::IpcFailed));
         assert!(outcome.error.is_some());
+        assert!(outcome.process_exited);
         assert!(outcome.unexited_process.is_none());
         assert!(child.try_has_exited());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn poisoned_pipe_skips_ipc_shutdown_and_waits_for_process_exit() -> Result<()> {
+        let child = spawn_exiting_child();
+        let outcome = stop_transport::<tokio::io::DuplexStream>(
+            None,
+            Some(child.clone()),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(outcome.failure_kind, Some(StopFailureKind::IpcFailed));
+        assert!(outcome.process_exited);
+        assert!(outcome.unexited_process.is_none());
+        assert!(child.try_has_exited());
+        Ok(())
+    }
+
+    #[test]
+    fn named_helper_mutex_blocks_second_holder_until_released() -> Result<()> {
+        let mutex_name = format!(r"Local\ClashVerge-HelperGuardTest-{}", std::process::id());
+        assert!(!is_named_helper_mutex_held(&mutex_name));
+
+        let guard = HelperInstanceGuard::try_acquire(&mutex_name)?.expect("first acquire should succeed");
+        // Probe from another OS thread because Windows mutexes are re-entrant on the owning thread.
+        let name_for_thread = mutex_name.clone();
+        let seen_held = std::thread::spawn(move || is_named_helper_mutex_held(&name_for_thread))
+            .join()
+            .expect("join mutex probe thread");
+        assert!(seen_held, "second thread must observe helper mutex as held");
+
+        let name_for_second = mutex_name.clone();
+        let second_acquired = std::thread::spawn(move || {
+            HelperInstanceGuard::try_acquire(&name_for_second)
+                .expect("try_acquire")
+                .is_some()
+        })
+        .join()
+        .expect("join second acquire thread");
+        assert!(!second_acquired, "second helper must not acquire held mutex");
+
+        drop(guard);
+        let name_after_drop = mutex_name.clone();
+        let seen_after_drop = std::thread::spawn(move || is_named_helper_mutex_held(&name_after_drop))
+            .join()
+            .expect("join post-drop probe thread");
+        assert!(!seen_after_drop, "mutex must be released once guard drops");
+
+        let reacquired = std::thread::spawn(move || {
+            HelperInstanceGuard::try_acquire(&mutex_name)
+                .expect("reacquire after drop")
+                .is_some()
+        })
+        .join()
+        .expect("join reacquire thread");
+        assert!(reacquired, "new helper must acquire mutex after prior guard drops");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn call_pipe_poisons_stream_on_timeout_and_cancellation() -> Result<()> {
+        // Case 1: Timeout poisons the pipe and immediately rejects follow-up requests.
+        let (client, _server) = tokio::io::duplex(4096);
+        let mut pipe = Some(client);
+        let cancel = CancellationToken::new();
+        let err = call_pipe(&mut pipe, Request::Sample, Duration::from_millis(50), &cancel)
+            .await
+            .expect_err("stalled server must time out");
+        assert!(err.to_string().contains("timed out"));
+        assert!(pipe.is_none(), "pipe must be poisoned after timeout");
+        let second_err = call_pipe(&mut pipe, Request::Sample, Duration::from_secs(1), &cancel)
+            .await
+            .expect_err("poisoned pipe must reject subsequent requests immediately");
+        assert!(second_err.to_string().contains("closed"));
+
+        // Case 2: Cancellation poisons the pipe immediately.
+        let (client2, _server2) = tokio::io::duplex(4096);
+        let mut pipe2 = Some(client2);
+        let cancel2 = CancellationToken::new();
+        let cancel_trigger = cancel2.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            cancel_trigger.cancel();
+        });
+        let cancel_err = call_pipe(&mut pipe2, Request::Sample, Duration::from_secs(5), &cancel2)
+            .await
+            .expect_err("cancelled call must fail");
+        assert!(cancel_err.to_string().contains("cancelled"));
+        assert!(pipe2.is_none(), "pipe must be poisoned after cancellation");
         Ok(())
     }
 }

@@ -170,11 +170,22 @@ pub(crate) async fn run_exit_cleanup_flow(stop_failed_notice: NoticeStatus) -> C
 
 pub async fn quit() {
     logging!(debug, Type::System, "启动退出流程");
+    #[cfg(all(windows, feature = "proxybridge-bundled"))]
+    {
+        handle::Handle::global().set_is_exiting();
+        let proxy_shutdown = crate::application_proxy::shutdown().await;
+        if !proxy_shutdown.is_process_confirmed_exited() {
+            logging!(
+                warn,
+                Type::System,
+                "Application proxy helper did not finish exiting before quit: {}",
+                proxy_shutdown.describe()
+            );
+        }
+    }
     let cleanup_result = run_exit_cleanup_flow(NoticeStatus::AppQuitCoreStopFailed).await;
 
     utils::server::shutdown_embedded_server();
-    #[cfg(all(windows, feature = "proxybridge-bundled"))]
-    crate::application_proxy::shutdown().await;
     let app_handle = handle::Handle::app_handle();
     app_handle.exit(if cleanup_result.all_success { 0 } else { 1 });
 }
@@ -291,7 +302,16 @@ async fn clean_session_ending_best_effort() -> CleanupResult {
     );
 
     #[cfg(all(windows, feature = "proxybridge-bundled"))]
-    let (result, ()) = tokio::join!(core_cleanup, crate::application_proxy::shutdown_for_session_ending());
+    let (result, proxy_shutdown) = tokio::join!(core_cleanup, crate::application_proxy::shutdown_for_session_ending());
+    #[cfg(all(windows, feature = "proxybridge-bundled"))]
+    if !proxy_shutdown.is_process_confirmed_exited() {
+        logging!(
+            warn,
+            Type::System,
+            "Session-ending application proxy shutdown incomplete: {}",
+            proxy_shutdown.describe()
+        );
+    }
     #[cfg(not(all(windows, feature = "proxybridge-bundled")))]
     let result = core_cleanup.await;
 

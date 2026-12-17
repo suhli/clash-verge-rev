@@ -9,13 +9,14 @@ use crate::{
     core::handle::Handle,
     utils::{dirs, help},
 };
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use clash_verge_logging::{Type, logging};
 use engine::{Counters, Endpoint, Plan};
 use model::{Action, RuleStats, Settings, Snapshot, Stored, View};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    future::Future,
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -26,68 +27,220 @@ use tokio::{
     sync::{Mutex, Notify},
     time::{sleep, timeout},
 };
-use transport::{ChildProcess, Helper};
+use tokio_util::sync::CancellationToken;
+use transport::{ChildProcess, Helper, StopFailureKind};
 
 pub use transport::run_helper;
 
-const NORMAL_SHUTDOWN_BUDGET: Duration = Duration::from_secs(9);
+// Calibrated to ProxyBridge_Stop() wait bounds while keeping interactive stop bounded.
+const NORMAL_SHUTDOWN_BUDGET: Duration = Duration::from_secs(20);
 const SESSION_ENDING_SHUTDOWN_BUDGET: Duration = Duration::from_millis(1500);
 const PENDING_EXIT_TICK_WAIT: Duration = Duration::from_millis(200);
-const PENDING_EXIT_SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
+const TUN_CONFLICT_STOP_WAIT: Duration = Duration::from_secs(5);
+const EXTERNAL_HELPER_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-// Lock ordering: always acquire `HELPER` before `STATE` when both are needed, and never hold
-// `STATE` across blocking/IPC helper operations so UI queries and tray reads stay non-blocking.
+// Strict acyclic lock hierarchy across the entire module:
+//   Config::lock_config_write -> HELPER -> PERSIST -> STATE -> (sync parking_lot locks)
+// `STATE` is never held across IPC, process waits, or disk I/O so UI queries and tray reads
+// stay non-blocking. `PERSIST` serializes every disk write so an older snapshot can never
+// overwrite a newer configuration.
 static HELPER: Mutex<HelperSlot> = Mutex::const_new(HelperSlot::new());
+static PERSIST: Mutex<()> = Mutex::const_new(());
 static STATE: Mutex<Option<Controller>> = Mutex::const_new(None);
+static HELPER_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+static LIFECYCLE_CANCEL: parking_lot::Mutex<Option<CancellationToken>> = parking_lot::Mutex::new(None);
 static MONITOR: MonitorLifecycle = MonitorLifecycle::new();
 
+#[derive(Debug)]
+pub(crate) enum ShutdownOutcome {
+    Stopped,
+    CoreStopFailed {
+        detail: String,
+        process_exited: bool,
+        pid: Option<u32>,
+    },
+    IpcFailed {
+        detail: String,
+        process_exited: bool,
+        pid: Option<u32>,
+    },
+    ProcessStillRunning {
+        pid: Option<u32>,
+        detail: String,
+    },
+    LockTimedOut {
+        detail: String,
+    },
+}
+
+impl ShutdownOutcome {
+    pub(crate) const fn is_process_confirmed_exited(&self) -> bool {
+        match self {
+            Self::Stopped => true,
+            Self::CoreStopFailed { process_exited, .. } | Self::IpcFailed { process_exited, .. } => *process_exited,
+            Self::ProcessStillRunning { .. } | Self::LockTimedOut { .. } => false,
+        }
+    }
+
+    pub(crate) fn describe(&self) -> String {
+        match self {
+            Self::Stopped => "Application proxy helper stopped cleanly".into(),
+            Self::CoreStopFailed {
+                detail,
+                process_exited,
+                pid,
+            } => format!("ProxyBridge stop failed ({detail}); helper PID {pid:?} exited={process_exited}"),
+            Self::IpcFailed {
+                detail,
+                process_exited,
+                pid,
+            } => {
+                format!("Application proxy IPC shutdown failed ({detail}); helper PID {pid:?} exited={process_exited}")
+            }
+            Self::ProcessStillRunning { pid, detail } => {
+                format!("Application proxy helper (PID {pid:?}) is still running: {detail}")
+            }
+            Self::LockTimedOut { detail } => {
+                format!("Timed out waiting for application proxy lifecycle lock: {detail}")
+            }
+        }
+    }
+}
+
+fn active_cancel_token() -> CancellationToken {
+    let mut guard = LIFECYCLE_CANCEL.lock();
+    if let Some(token) = guard.as_ref() {
+        token.clone()
+    } else {
+        let token = CancellationToken::new();
+        if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+            token.cancel();
+        }
+        *guard = Some(token.clone());
+        token
+    }
+}
+
+fn cancel_active_operations() {
+    let mut guard = LIFECYCLE_CANCEL.lock();
+    if let Some(token) = guard.as_ref() {
+        token.cancel();
+    } else {
+        let token = CancellationToken::new();
+        token.cancel();
+        *guard = Some(token);
+    }
+}
+
+fn reset_active_operations() {
+    *LIFECYCLE_CANCEL.lock() = Some(CancellationToken::new());
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MonitorPhase {
+    Stopped,
+    Running { generation: u64, restart_requested: bool },
+}
+
+struct MonitorState {
+    phase: MonitorPhase,
+    next_generation: u64,
+}
+
+/// Single-lock state machine guaranteeing at most one live monitor task and zero lost
+/// restarts across exit-cancellation races, while never auto-respawning after a panic.
 struct MonitorLifecycle {
-    running: AtomicBool,
-    wanted: AtomicBool,
+    state: parking_lot::Mutex<MonitorState>,
     wake: Notify,
 }
 
 impl MonitorLifecycle {
     const fn new() -> Self {
         Self {
-            running: AtomicBool::new(false),
-            wanted: AtomicBool::new(false),
+            state: parking_lot::Mutex::new(MonitorState {
+                phase: MonitorPhase::Stopped,
+                next_generation: 0,
+            }),
             wake: Notify::const_new(),
         }
     }
 
-    fn request_start(&self, is_exiting: bool) -> bool {
-        if is_exiting {
+    fn request_start(&self, is_exiting: impl FnOnce() -> bool) -> Option<u64> {
+        let mut guard = self.state.lock();
+        if is_exiting() {
+            return None;
+        }
+        match &mut guard.phase {
+            MonitorPhase::Stopped => {
+                guard.next_generation = guard.next_generation.wrapping_add(1).max(1);
+                let generation = guard.next_generation;
+                guard.phase = MonitorPhase::Running {
+                    generation,
+                    restart_requested: false,
+                };
+                Some(generation)
+            }
+            MonitorPhase::Running { restart_requested, .. } => {
+                *restart_requested = true;
+                drop(guard);
+                self.wake.notify_one();
+                None
+            }
+        }
+    }
+
+    /// Atomically checks `is_exiting()` under the state lock so a concurrent `request_start`
+    /// after exit cancellation cannot be clobbered by a stopping monitor.
+    fn should_exit_loop(&self, my_generation: u64, is_exiting: impl FnOnce() -> bool) -> bool {
+        let mut guard = self.state.lock();
+        if !is_exiting() {
+            if let MonitorPhase::Running {
+                generation,
+                restart_requested,
+            } = &mut guard.phase
+                && *generation == my_generation
+            {
+                *restart_requested = false;
+            }
             return false;
         }
-        self.wanted.store(true, Ordering::Release);
-        if self
-            .running
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+        if let MonitorPhase::Running {
+            generation,
+            restart_requested,
+        } = &mut guard.phase
+            && *generation == my_generation
         {
-            true
-        } else {
-            self.wake.notify_one();
-            false
+            *restart_requested = false;
         }
+        drop(guard);
+        true
     }
 
-    fn mark_stopping_for_exit(&self) {
-        self.wanted.store(false, Ordering::Release);
-    }
-
-    /// Releases the running slot and returns `true` when a concurrent `request_start` raced
-    /// with loop teardown after exit was aborted, requiring an immediate respawn.
-    fn finish_run(&self, is_exiting: bool) -> bool {
-        self.running.store(false, Ordering::Release);
-        if !is_exiting && self.wanted.load(Ordering::Acquire) {
-            self.running
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        } else {
-            false
+    /// Called when a monitor task drops (normal exit or panic). Returns `Some(new_gen)` only
+    /// if a non-panicking task exited while a recovery `request_start` had arrived after exit
+    /// cancellation.
+    fn finish_task(&self, my_generation: u64, panicked: bool, is_exiting: impl FnOnce() -> bool) -> Option<u64> {
+        let mut guard = self.state.lock();
+        let restart_requested = match guard.phase {
+            MonitorPhase::Running {
+                generation,
+                restart_requested,
+            } if generation == my_generation => restart_requested,
+            _ => return None,
+        };
+        guard.phase = MonitorPhase::Stopped;
+        if panicked || !restart_requested || is_exiting() {
+            return None;
         }
+        guard.next_generation = guard.next_generation.wrapping_add(1).max(1);
+        let generation = guard.next_generation;
+        guard.phase = MonitorPhase::Running {
+            generation,
+            restart_requested: false,
+        };
+        drop(guard);
+        Some(generation)
     }
 
     fn wake(&self) {
@@ -100,6 +253,8 @@ struct HelperSlot {
     applied: Option<Plan>,
     probe: Option<(Option<Endpoint>, Instant, bool)>,
     pending_exit: Option<ChildProcess>,
+    helper_epoch: u64,
+    sample_seq: u64,
 }
 
 impl HelperSlot {
@@ -109,47 +264,104 @@ impl HelperSlot {
             applied: None,
             probe: None,
             pending_exit: None,
+            helper_epoch: 0,
+            sample_seq: 0,
         }
+    }
+
+    const fn is_active(&self) -> bool {
+        self.helper.is_some() || self.pending_exit.is_some()
+    }
+
+    fn sync_active_flag(&self) {
+        HELPER_ACTIVE.store(self.is_active(), Ordering::Release);
+    }
+
+    fn next_sample_seq(&mut self) -> (u64, u64) {
+        self.sample_seq = self.sample_seq.wrapping_add(1).max(1);
+        (self.helper_epoch, self.sample_seq)
     }
 
     async fn reclaim_pending_exit(&mut self, wait: Duration) -> Result<()> {
         let Some(process) = self.pending_exit.take() else {
+            self.sync_active_flag();
             return Ok(());
         };
         match process.wait_exit(wait).await {
-            Ok(true) => Ok(()),
+            Ok(true) => {
+                self.sync_active_flag();
+                Ok(())
+            }
             Ok(false) => {
                 let pid = process.pid();
                 self.pending_exit = Some(process);
-                anyhow::bail!("Previous application proxy helper (PID {pid}) has not exited yet")
+                self.sync_active_flag();
+                bail!("Previous application proxy helper (PID {pid}) has not exited yet")
             }
             Err(error) => {
                 self.pending_exit = Some(process);
+                self.sync_active_flag();
                 Err(error)
             }
         }
     }
 
-    async fn stop_current(&mut self, budget: Duration) -> Option<anyhow::Error> {
-        let mut stop_error = None;
+    async fn stop_current_until(&mut self, deadline: Instant) -> ShutdownOutcome {
+        self.applied = None;
+        self.probe = None;
+
         if let Some(helper) = self.helper.take() {
-            let outcome = helper.stop(budget).await;
-            if let Some(error) = outcome.error {
-                logging!(warn, Type::System, "Application proxy helper stop error: {error:#}");
-                stop_error = Some(error);
-            }
+            let outcome = helper.stop_until(deadline).await;
             if let Some(process) = outcome.unexited_process {
                 self.pending_exit = Some(process);
             }
-        } else if self.pending_exit.is_some() {
-            let wait = budget.min(PENDING_EXIT_SHUTDOWN_WAIT);
-            if let Err(error) = self.reclaim_pending_exit(wait).await {
-                stop_error = Some(error);
+            self.sync_active_flag();
+            if let Some(error) = outcome.error {
+                logging!(
+                    warn,
+                    Type::System,
+                    "Application proxy helper stop error (exited={}): {error:#}",
+                    outcome.process_exited
+                );
+                let detail = format!("{error:#}");
+                return match outcome.failure_kind {
+                    Some(StopFailureKind::CoreStopFailed) => ShutdownOutcome::CoreStopFailed {
+                        detail,
+                        process_exited: outcome.process_exited,
+                        pid: outcome.pid,
+                    },
+                    Some(StopFailureKind::IpcFailed) => ShutdownOutcome::IpcFailed {
+                        detail,
+                        process_exited: outcome.process_exited,
+                        pid: outcome.pid,
+                    },
+                    Some(StopFailureKind::ExitTimeout) | None => {
+                        if outcome.process_exited {
+                            ShutdownOutcome::Stopped
+                        } else {
+                            ShutdownOutcome::ProcessStillRunning {
+                                pid: outcome.pid,
+                                detail,
+                            }
+                        }
+                    }
+                };
+            }
+            return ShutdownOutcome::Stopped;
+        }
+
+        if let Some(pid) = self.pending_exit.as_ref().map(ChildProcess::pid) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if let Err(error) = self.reclaim_pending_exit(remaining).await {
+                return ShutdownOutcome::ProcessStillRunning {
+                    pid: Some(pid),
+                    detail: format!("{error:#}"),
+                };
             }
         }
-        self.applied = None;
-        self.probe = None;
-        stop_error
+
+        self.sync_active_flag();
+        ShutdownOutcome::Stopped
     }
 }
 
@@ -163,7 +375,10 @@ struct Controller {
     node_checked_at: Option<Instant>,
     system_proxy_checked_at: Option<Instant>,
     attempted: bool,
-    dirty: bool,
+    revision: u64,
+    persisted_revision: u64,
+    last_sample_epoch: u64,
+    last_sample_seq: u64,
 }
 
 fn settings_path() -> Result<PathBuf> {
@@ -203,12 +418,62 @@ async fn load(state: &mut Option<Controller>) -> Result<&mut Controller> {
     state.as_mut().context("Application proxy configuration is unavailable")
 }
 
-async fn save(stored: &Stored) -> Result<()> {
+async fn write_stored_file(stored: &Stored) -> Result<()> {
     let path = settings_path()?;
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
     help::save_yaml_str(&path, &serde_json::to_string_pretty(stored)?, None).await
+}
+
+async fn persist_latest_with_writer<W, Fut>(
+    persist_lock: &Mutex<()>,
+    state_lock: &Mutex<Option<Controller>>,
+    force: bool,
+    mut write_fn: W,
+) -> Result<()>
+where
+    W: FnMut(Stored) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    let _persist_guard = persist_lock.lock().await;
+    loop {
+        let next = {
+            let mut guard = state_lock.lock().await;
+            let state = load(&mut guard).await?;
+            let snapshot = state
+                .needs_persist(force)
+                .then(|| (state.revision, state.stored.clone()));
+            drop(guard);
+            snapshot
+        };
+        let Some((rev, stored)) = next else {
+            return Ok(());
+        };
+        write_fn(stored).await?;
+        let keep_flushing = {
+            let mut guard = state_lock.lock().await;
+            let more = if let Some(state) = guard.as_mut() {
+                state.persisted_revision = state.persisted_revision.max(rev);
+                state.saved_at = Some(Instant::now());
+                force && state.revision > state.persisted_revision
+            } else {
+                false
+            };
+            drop(guard);
+            more
+        };
+        if !keep_flushing {
+            return Ok(());
+        }
+    }
+}
+
+async fn persist_totals_if_needed(force: bool) -> Result<()> {
+    persist_latest_with_writer(&PERSIST, &STATE, force, |stored| async move {
+        write_stored_file(&stored).await
+    })
+    .await
 }
 
 async fn tun_active() -> bool {
@@ -224,12 +489,52 @@ async fn tun_active() -> bool {
             .unwrap_or(false)
 }
 
-pub(crate) async fn tun_conflict() -> bool {
-    STATE
-        .lock()
-        .await
-        .as_ref()
-        .is_some_and(|state| state.stored.settings.enabled)
+async fn wait_for_external_helper_exit(deadline: Instant) -> bool {
+    loop {
+        if !transport::external_helper_alive() {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        sleep(remaining.min(EXTERNAL_HELPER_POLL_INTERVAL)).await;
+    }
+}
+
+/// Checks both configured enabled state and live WinDivert/Helper residency so enabling TUN
+/// immediately after disabling application proxy cannot overlap with a still-stopping helper.
+pub(crate) async fn ensure_no_tun_conflict() -> Result<()> {
+    let enabled = {
+        let guard = STATE.lock().await;
+        guard.as_ref().is_some_and(|state| state.stored.settings.enabled)
+    };
+    ensure!(!enabled, "Turn off application proxy before enabling TUN");
+
+    if !HELPER_ACTIVE.load(Ordering::Acquire) && !transport::external_helper_alive() {
+        return Ok(());
+    }
+
+    MONITOR.wake();
+    let deadline = Instant::now() + TUN_CONFLICT_STOP_WAIT;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let Ok(mut slot) = timeout(remaining, HELPER.lock()).await else {
+        bail!("Application proxy helper is still stopping; wait for it to exit before enabling TUN");
+    };
+    if slot.is_active() {
+        let outcome = slot.stop_current_until(deadline).await;
+        if !outcome.is_process_confirmed_exited() {
+            bail!(
+                "Application proxy helper is still stopping ({}); wait for it to exit before enabling TUN",
+                outcome.describe()
+            );
+        }
+    }
+    drop(slot);
+    if !wait_for_external_helper_exit(deadline).await {
+        bail!("An external application proxy helper is still running; wait for it to exit before enabling TUN");
+    }
+    Ok(())
 }
 
 async fn endpoint_and_mode(send_domain_to_proxy: bool) -> (Option<Endpoint>, Vec<u16>, bool) {
@@ -334,12 +639,36 @@ async fn query_global_node() -> (Option<String>, Option<u16>) {
     (None, None)
 }
 
+struct SampleBoundary {
+    epoch: u64,
+    seq: u64,
+    counts: Vec<(u32, Counters)>,
+}
+
+const fn counter_delta(current: u64, previous: u64) -> u64 {
+    if current >= previous {
+        current - previous
+    } else {
+        // ProxyBridge reset its internal counters (e.g. after endpoint change restart).
+        current
+    }
+}
+
 impl Controller {
     fn view(&self) -> View {
         View {
             settings: self.stored.settings.clone(),
             stats: self.snapshot.clone(),
         }
+    }
+
+    fn bump_revision(&mut self) -> u64 {
+        self.revision = self.revision.wrapping_add(1).max(1);
+        self.revision
+    }
+
+    const fn is_dirty(&self) -> bool {
+        self.revision > self.persisted_revision
     }
 
     fn mark_stopped(&mut self) {
@@ -356,16 +685,33 @@ impl Controller {
         }
     }
 
-    fn apply_sample(&mut self, counts: Vec<(u32, Counters)>) {
+    fn apply_sample(&mut self, epoch: u64, seq: u64, counts: Vec<(u32, Counters)>) -> bool {
+        if epoch < self.last_sample_epoch || (epoch == self.last_sample_epoch && seq <= self.last_sample_seq) {
+            return false;
+        }
+        if epoch > self.last_sample_epoch {
+            self.previous.clear();
+            self.sampled_at = None;
+        }
+        self.last_sample_epoch = epoch;
+        self.last_sample_seq = seq;
+
+        let active_ids: BTreeSet<u32> = self.stored.settings.rules.iter().map(|rule| rule.id).collect();
+        self.previous.retain(|id, _| active_ids.contains(id));
+
         let instant = Instant::now();
         let elapsed = self
             .sampled_at
             .replace(instant)
             .map(|before| instant.duration_since(before));
+        let mut changed_totals = false;
         for (id, count) in counts {
+            if !active_ids.contains(&id) {
+                continue;
+            }
             let prev = self.previous.insert(id, count).unwrap_or_default();
-            let sent = count.sent.saturating_sub(prev.sent);
-            let received = count.received.saturating_sub(prev.received);
+            let sent = counter_delta(count.sent, prev.sent);
+            let received = counter_delta(count.received, prev.received);
             let totals = self.stored.totals.entry(id).or_default();
             let stat: &mut RuleStats = self.snapshot.rules.entry(id).or_default();
             totals.sent = totals.sent.saturating_add(sent);
@@ -377,21 +723,52 @@ impl Controller {
             stat.upload_rate = elapsed.map_or(0, |period| rate(sent, period));
             stat.download_rate = elapsed.map_or(0, |period| rate(received, period));
             stat.active = count.active;
-            stat.failures = stat.failures.saturating_add(count.failed.saturating_sub(prev.failed));
-            let established = count.established.saturating_sub(prev.established);
-            if let Some(mean) = count
-                .connect_ms
-                .saturating_sub(prev.connect_ms)
-                .checked_div(established)
-            {
+            stat.failures = stat.failures.saturating_add(counter_delta(count.failed, prev.failed));
+            let established = counter_delta(count.established, prev.established);
+            if let Some(mean) = counter_delta(count.connect_ms, prev.connect_ms).checked_div(established) {
                 stat.connection_delay = Some(stat.connection_delay.map_or(mean, |old| (old * 3 + mean) / 4));
             }
-            self.dirty |= sent != 0 || received != 0;
+            changed_totals |= sent != 0 || received != 0;
         }
+        if changed_totals {
+            self.bump_revision();
+        }
+        true
+    }
+
+    /// Resets totals at an exact `(epoch, seq)` boundary so any earlier sample is rejected
+    /// and bytes already transferred before the reset are absorbed into `previous`.
+    fn reset_totals_at_boundary(&mut self, boundary: Option<SampleBoundary>) {
+        let active_ids: BTreeSet<u32> = self.stored.settings.rules.iter().map(|rule| rule.id).collect();
+        if let Some(SampleBoundary { epoch, seq, counts }) = boundary
+            && (epoch > self.last_sample_epoch || (epoch == self.last_sample_epoch && seq > self.last_sample_seq))
+        {
+            if epoch > self.last_sample_epoch {
+                self.previous.clear();
+            }
+            self.last_sample_epoch = epoch;
+            self.last_sample_seq = seq;
+            self.previous.retain(|id, _| active_ids.contains(id));
+            for (id, count) in counts {
+                if active_ids.contains(&id) {
+                    self.previous.insert(id, count);
+                }
+            }
+            self.sampled_at = Some(Instant::now());
+        }
+        self.stored.totals.clear();
+        self.snapshot.rules.retain(|id, _| active_ids.contains(id));
+        for stat in self.snapshot.rules.values_mut() {
+            stat.upload_total = 0;
+            stat.download_total = 0;
+            stat.session_upload = 0;
+            stat.session_download = 0;
+        }
+        self.bump_revision();
     }
 
     fn needs_persist(&self, force: bool) -> bool {
-        self.dirty
+        self.is_dirty()
             && (force
                 || self
                     .saved_at
@@ -399,24 +776,15 @@ impl Controller {
     }
 }
 
-async fn persist_totals_if_needed(force: bool) -> Result<()> {
-    let to_save = {
-        let mut guard = STATE.lock().await;
-        let state = load(&mut guard).await?;
-        let snapshot = state.needs_persist(force).then(|| state.stored.clone());
-        drop(guard);
-        snapshot
-    };
-    if let Some(stored) = to_save {
-        save(&stored).await?;
-        let mut guard = STATE.lock().await;
-        if let Some(state) = guard.as_mut() {
-            state.saved_at = Some(Instant::now());
-            state.dirty = false;
-        }
-        drop(guard);
-    }
-    Ok(())
+fn has_active_proxy_rules(settings: &Settings) -> bool {
+    settings
+        .rules
+        .iter()
+        .any(|rule| rule.enabled && rule.action != Action::Direct)
+}
+
+fn is_shutdown_or_exiting() -> bool {
+    Handle::global().is_exiting() || SHUTDOWN_REQUESTED.load(Ordering::Acquire)
 }
 
 async fn refresh_system_proxy_status() {
@@ -431,21 +799,31 @@ async fn refresh_system_proxy_status() {
 }
 
 async fn stop_when_inactive(slot: &mut HelperSlot) {
+    if is_shutdown_or_exiting() {
+        return;
+    }
+    let cancel = active_cancel_token();
     if let Some(helper) = slot.helper.as_mut()
-        && let Ok(counts) = helper.sample().await
+        && helper.is_pipe_healthy()
+        && let Ok(counts) = helper.sample(&cancel).await
     {
+        let (epoch, seq) = slot.next_sample_seq();
         let mut guard = STATE.lock().await;
         if let Some(state) = guard.as_mut() {
-            state.apply_sample(counts);
+            state.apply_sample(epoch, seq, counts);
         }
         drop(guard);
     }
-    let stop_error = slot.stop_current(NORMAL_SHUTDOWN_BUDGET).await;
+    if is_shutdown_or_exiting() {
+        return;
+    }
+    let outcome = slot.stop_current_until(Instant::now() + NORMAL_SHUTDOWN_BUDGET).await;
+    let error_text = (!matches!(outcome, ShutdownOutcome::Stopped)).then(|| outcome.describe());
     let mut guard = STATE.lock().await;
     if let Some(state) = guard.as_mut() {
         state.mark_stopped();
         state.attempted = false;
-        state.snapshot.error = stop_error.map(|error| format!("{error:#}"));
+        state.snapshot.error = error_text;
         osd::publish(&state.stored.settings, &state.snapshot);
     }
     drop(guard);
@@ -458,17 +836,20 @@ async fn stop_when_inactive(slot: &mut HelperSlot) {
     }
 }
 
-async fn tick_active_helper(slot: &mut HelperSlot, settings: &Settings, attempted: bool) -> Result<(bool, bool)> {
+async fn tick_active_helper(slot: &mut HelperSlot, attempted: bool) -> Result<(bool, bool)> {
+    let cancel = active_cancel_token();
     if slot.helper.as_ref().is_some_and(Helper::has_exited) {
-        let _ = slot.stop_current(Duration::from_millis(500)).await;
-        anyhow::bail!("Application proxy helper exited unexpectedly");
+        let _ = slot
+            .stop_current_until(Instant::now() + Duration::from_millis(500))
+            .await;
+        bail!("Application proxy helper exited unexpectedly");
     }
 
     if slot.helper.is_none() && !attempted {
         slot.reclaim_pending_exit(PENDING_EXIT_TICK_WAIT).await?;
         ensure!(
-            !Handle::global().is_exiting(),
-            "Application is exiting; refusing to start application proxy helper"
+            !is_shutdown_or_exiting(),
+            "Application is shutting down; refusing to start application proxy helper"
         );
         {
             let mut guard = STATE.lock().await;
@@ -477,20 +858,44 @@ async fn tick_active_helper(slot: &mut HelperSlot, settings: &Settings, attempte
             }
             drop(guard);
         }
-        match Helper::start().await {
-            Ok(helper) => slot.helper = Some(helper),
+        HELPER_ACTIVE.store(true, Ordering::Release);
+        match Helper::start(&cancel).await {
+            Ok(helper) => {
+                slot.helper_epoch = slot.helper_epoch.wrapping_add(1).max(1);
+                slot.sample_seq = 0;
+                slot.helper = Some(helper);
+                slot.sync_active_flag();
+            }
             Err((error, unexited)) => {
                 if let Some(process) = unexited {
                     slot.pending_exit = Some(process);
                 }
+                slot.sync_active_flag();
                 return Err(error);
             }
         }
     }
 
-    let Some(helper) = slot.helper.as_mut() else {
+    if slot.helper.is_none() {
+        return Ok((false, false));
+    }
+
+    // Re-read the freshest settings AFTER any potentially slow helper startup so stale rules
+    // or a disabled toggle saved concurrently are never applied.
+    let settings = {
+        let guard = STATE.lock().await;
+        guard.as_ref().map(|state| state.stored.settings.clone())
+    };
+    let Some(settings) = settings else {
         return Ok((false, false));
     };
+    if is_shutdown_or_exiting() {
+        return Ok((false, false));
+    }
+    if !settings.enabled || !has_active_proxy_rules(&settings) || tun_active().await {
+        stop_when_inactive(slot).await;
+        return Ok((false, false));
+    }
 
     let (endpoint, bypass_ports, global) = endpoint_and_mode(settings.send_domain_to_proxy).await;
     if slot
@@ -509,22 +914,48 @@ async fn tick_active_helper(slot: &mut HelperSlot, settings: &Settings, attempte
         slot.probe = Some((endpoint.clone(), Instant::now(), ready));
     }
     let ready = slot.probe.as_ref().is_some_and(|(_, _, ready)| *ready);
+
+    // Re-check latest settings right before `apply` to avoid applying superseded rules.
+    let latest_settings = {
+        let guard = STATE.lock().await;
+        guard.as_ref().map(|state| state.stored.settings.clone())
+    };
+    let Some(latest_settings) = latest_settings else {
+        return Ok((false, false));
+    };
+    if is_shutdown_or_exiting() {
+        return Ok((false, false));
+    }
+    if !latest_settings.enabled || !has_active_proxy_rules(&latest_settings) {
+        stop_when_inactive(slot).await;
+        return Ok((false, false));
+    }
+
     let plan = Plan {
         endpoint,
         bypass_ports,
-        rules: settings.rules.iter().map(engine::EngineRule::from).collect(),
-        fail_open: settings.fail_open,
+        rules: latest_settings.rules.iter().map(engine::EngineRule::from).collect(),
+        fail_open: latest_settings.fail_open,
         ready,
     };
     if slot.applied.as_ref() != Some(&plan) {
-        helper.apply(plan.clone()).await?;
+        let Some(helper) = slot.helper.as_mut() else {
+            return Ok((false, false));
+        };
+        helper.apply(plan.clone(), &cancel).await?;
         slot.applied = Some(plan);
     }
-    let counts = helper.sample().await?;
+    let counts = {
+        let Some(helper) = slot.helper.as_mut() else {
+            return Ok((false, false));
+        };
+        helper.sample(&cancel).await?
+    };
+    let (epoch, seq) = slot.next_sample_seq();
     {
         let mut guard = STATE.lock().await;
         if let Some(state) = guard.as_mut() {
-            state.apply_sample(counts);
+            state.apply_sample(epoch, seq, counts);
             state.snapshot.running = true;
             state.snapshot.endpoint_ready = ready;
             state.snapshot.error = None;
@@ -592,24 +1023,31 @@ async fn run_tick(slot: &mut HelperSlot) -> u64 {
         refresh_system_proxy_status().await;
     }
 
-    let has_rules = settings
-        .rules
-        .iter()
-        .any(|rule| rule.enabled && rule.action != Action::Direct);
-    if !settings.enabled || !has_rules || tun_conflict || Handle::global().is_exiting() {
+    if is_shutdown_or_exiting() {
+        return 1000;
+    }
+
+    if !settings.enabled || !has_active_proxy_rules(&settings) || tun_conflict {
         stop_when_inactive(slot).await;
         return 1000;
     }
 
-    match tick_active_helper(slot, &settings, attempted).await {
+    match tick_active_helper(slot, attempted).await {
         Ok((true, check_global_node)) => refresh_global_node_if_due(check_global_node).await,
         Ok((false, _)) => {}
         Err(error) => {
-            let _ = slot.stop_current(NORMAL_SHUTDOWN_BUDGET).await;
+            let mut error_text = format!("{error:#}");
+            // Skip prolonged stop wait when a shutdown is already taking over.
+            if !is_shutdown_or_exiting() {
+                let outcome = slot.stop_current_until(Instant::now() + NORMAL_SHUTDOWN_BUDGET).await;
+                if !matches!(outcome, ShutdownOutcome::Stopped) {
+                    error_text = format!("{error_text}; cleanup failed: {}", outcome.describe());
+                }
+            }
             let mut guard = STATE.lock().await;
             if let Some(state) = guard.as_mut() {
                 state.mark_stopped();
-                state.snapshot.error = Some(format!("{error:#}"));
+                state.snapshot.error = Some(error_text);
             }
             drop(guard);
         }
@@ -721,31 +1159,80 @@ pub async fn view() -> Result<Value> {
     Ok(serde_json::to_value(view)?)
 }
 
+async fn commit_state_change_with_writer<F, W, Fut>(
+    persist_lock: &Mutex<()>,
+    state_lock: &Mutex<Option<Controller>>,
+    prepare: F,
+    write_fn: W,
+) -> Result<()>
+where
+    F: FnOnce(&Controller) -> Result<Stored>,
+    W: FnOnce(Stored) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    let _persist_guard = persist_lock.lock().await;
+    let (base_rev, next_stored) = {
+        let mut guard = state_lock.lock().await;
+        let state = load(&mut guard).await?;
+        let base_rev = state.revision;
+        let next_stored = prepare(state)?;
+        drop(guard);
+        (base_rev, next_stored)
+    };
+    write_fn(next_stored.clone()).await?;
+    let mut guard = state_lock.lock().await;
+    if let Some(state) = guard.as_mut() {
+        let concurrent_traffic = state.revision != base_rev;
+        let active_ids: BTreeSet<u32> = next_stored.settings.rules.iter().map(|rule| rule.id).collect();
+        state.stored.settings = next_stored.settings;
+        state.stored.last_id = next_stored.last_id;
+        state.stored.totals.retain(|id, _| active_ids.contains(id));
+        state.snapshot.rules.retain(|id, _| active_ids.contains(id));
+        state.previous.retain(|id, _| active_ids.contains(id));
+        let rev = state.bump_revision();
+        if !concurrent_traffic {
+            state.persisted_revision = state.persisted_revision.max(rev);
+        }
+        state.saved_at = Some(Instant::now());
+    }
+    drop(guard);
+    Ok(())
+}
+
 pub async fn save_settings(settings: Value) -> Result<Value> {
-    let mut settings: Settings = serde_json::from_value(settings)?;
+    let settings: Settings = serde_json::from_value(settings)?;
     {
         let _configuration = Config::lock_config_write().await;
         ensure!(
             !settings.enabled || !tun_active().await,
             "Turn off TUN before enabling application proxy"
         );
-        let mut guard = STATE.lock().await;
-        let state = load(&mut guard).await?;
-        let mut stored = state.stored.clone();
-        validate(&mut settings, &mut stored.last_id)?;
-        stored.settings = settings;
-        stored
-            .totals
-            .retain(|id, _| stored.settings.rules.iter().any(|rule| rule.id == *id));
-        save(&stored).await?;
-        state
-            .snapshot
-            .rules
-            .retain(|id, _| stored.settings.rules.iter().any(|rule| rule.id == *id));
-        state.attempted = false;
-        state.stored = stored;
-        osd::publish(&state.stored.settings, &state.snapshot);
-        drop(guard);
+        commit_state_change_with_writer(
+            &PERSIST,
+            &STATE,
+            |state| {
+                let mut validated = settings;
+                let mut next_last_id = state.stored.last_id;
+                validate(&mut validated, &mut next_last_id)?;
+                let mut totals = state.stored.totals.clone();
+                totals.retain(|id, _| validated.rules.iter().any(|rule| rule.id == *id));
+                Ok(Stored {
+                    settings: validated,
+                    last_id: next_last_id,
+                    totals,
+                })
+            },
+            |stored| async move { write_stored_file(&stored).await },
+        )
+        .await?;
+        {
+            let mut guard = STATE.lock().await;
+            if let Some(state) = guard.as_mut() {
+                state.attempted = false;
+                osd::publish(&state.stored.settings, &state.snapshot);
+            }
+            drop(guard);
+        }
     }
     start_monitor();
     let _ = crate::core::tray::Tray::global().update_menu().await;
@@ -769,59 +1256,96 @@ pub(crate) enum TraySwitch {
 pub(crate) async fn toggle_tray(switch: TraySwitch) -> Result<()> {
     {
         let _configuration = Config::lock_config_write().await;
-        let mut guard = STATE.lock().await;
-        let state = load(&mut guard).await?;
-        let mut stored = state.stored.clone();
-        match switch {
-            TraySwitch::Proxy => {
-                let enabled = !stored.settings.enabled;
-                ensure!(
-                    !enabled || !tun_active().await,
-                    "Turn off TUN before enabling application proxy"
-                );
-                stored.settings.enabled = enabled;
-                state.attempted = false;
+        if matches!(switch, TraySwitch::Proxy) {
+            let currently_enabled = {
+                let mut guard = STATE.lock().await;
+                let state = load(&mut guard).await?;
+                let enabled = state.stored.settings.enabled;
+                drop(guard);
+                enabled
+            };
+            if !currently_enabled {
+                ensure!(!tun_active().await, "Turn off TUN before enabling application proxy");
             }
-            TraySwitch::GlobalOverlay => stored.settings.overlay.global = !stored.settings.overlay.global,
-            TraySwitch::WindowOverlay => stored.settings.overlay.windows = !stored.settings.overlay.windows,
         }
-        save(&stored).await?;
-        state.stored = stored;
-        osd::publish(&state.stored.settings, &state.snapshot);
-        drop(guard);
+        let reset_attempted = matches!(switch, TraySwitch::Proxy);
+        commit_state_change_with_writer(
+            &PERSIST,
+            &STATE,
+            |state| {
+                let mut next_stored = state.stored.clone();
+                match switch {
+                    TraySwitch::Proxy => {
+                        next_stored.settings.enabled = !next_stored.settings.enabled;
+                    }
+                    TraySwitch::GlobalOverlay => {
+                        next_stored.settings.overlay.global = !next_stored.settings.overlay.global;
+                    }
+                    TraySwitch::WindowOverlay => {
+                        next_stored.settings.overlay.windows = !next_stored.settings.overlay.windows;
+                    }
+                }
+                Ok(next_stored)
+            },
+            |stored| async move { write_stored_file(&stored).await },
+        )
+        .await?;
+        {
+            let mut guard = STATE.lock().await;
+            if let Some(state) = guard.as_mut() {
+                if reset_attempted {
+                    state.attempted = false;
+                }
+                osd::publish(&state.stored.settings, &state.snapshot);
+            }
+            drop(guard);
+        }
     }
     start_monitor();
     Ok(())
 }
 
 pub async fn reset_totals() -> Result<Value> {
-    let sample = {
+    let cancel = active_cancel_token();
+    {
+        // Hold `HELPER` across sample -> state reset so no concurrent tick can apply an older
+        // or interleaved sample across the reset boundary. Lock order: HELPER -> PERSIST -> STATE.
         let mut slot = HELPER.lock().await;
-        let counts = if let Some(helper) = slot.helper.as_mut() {
-            helper.sample().await.ok()
+        let boundary = if let Some(helper) = slot.helper.as_mut()
+            && helper.is_pipe_healthy()
+            && let Ok(counts) = helper.sample(&cancel).await
+        {
+            let (epoch, seq) = slot.next_sample_seq();
+            Some(SampleBoundary { epoch, seq, counts })
         } else {
             None
         };
+        let _persist_guard = PERSIST.lock().await;
+        let (base_rev, to_write) = {
+            let mut guard = STATE.lock().await;
+            let state = load(&mut guard).await?;
+            let base_rev = state.revision;
+            let mut next_stored = state.stored.clone();
+            next_stored.totals.clear();
+            drop(guard);
+            (base_rev, next_stored)
+        };
+        write_stored_file(&to_write).await?;
+        {
+            let mut guard = STATE.lock().await;
+            if let Some(state) = guard.as_mut() {
+                let concurrent_change = state.revision != base_rev;
+                state.reset_totals_at_boundary(boundary);
+                if !concurrent_change {
+                    state.persisted_revision = state.persisted_revision.max(state.revision);
+                }
+                state.saved_at = Some(Instant::now());
+                osd::publish(&state.stored.settings, &state.snapshot);
+            }
+            drop(guard);
+        }
+        drop(_persist_guard);
         drop(slot);
-        counts
-    };
-    {
-        let mut guard = STATE.lock().await;
-        let state = load(&mut guard).await?;
-        if let Some(counts) = sample {
-            state.apply_sample(counts);
-        }
-        let mut stored = state.stored.clone();
-        stored.totals.clear();
-        save(&stored).await?;
-        state.stored = stored;
-        for stat in state.snapshot.rules.values_mut() {
-            stat.upload_total = 0;
-            stat.download_total = 0;
-            stat.session_upload = 0;
-            stat.session_download = 0;
-        }
-        drop(guard);
     }
     view().await
 }
@@ -833,70 +1357,124 @@ pub async fn processes() -> Result<Value> {
 }
 
 pub(crate) async fn save_overlay_position(x: i32, y: i32) {
-    let mut guard = STATE.lock().await;
-    if let Ok(state) = load(&mut guard).await {
-        let mut stored = state.stored.clone();
-        stored.settings.overlay.global_x = x;
-        stored.settings.overlay.global_y = y;
-        if save(&stored).await.is_ok() {
-            state.stored = stored;
-        }
-    }
+    let _ = commit_state_change_with_writer(
+        &PERSIST,
+        &STATE,
+        |state| {
+            let mut next_stored = state.stored.clone();
+            next_stored.settings.overlay.global_x = x;
+            next_stored.settings.overlay.global_y = y;
+            Ok(next_stored)
+        },
+        |stored| async move { write_stored_file(&stored).await },
+    )
+    .await;
 }
 
-async fn shutdown_with_budget(budget: Duration) {
+async fn acquire_helper_for_shutdown(
+    helper_lock: &Mutex<HelperSlot>,
+    deadline: Instant,
+    budget: Duration,
+) -> Result<tokio::sync::MutexGuard<'_, HelperSlot>, ShutdownOutcome> {
+    let lock_budget = deadline.saturating_duration_since(Instant::now());
+    timeout(lock_budget, helper_lock.lock())
+        .await
+        .map_err(|_| ShutdownOutcome::LockTimedOut {
+            detail: format!("Helper lifecycle lock remained busy for {} ms", budget.as_millis()),
+        })
+}
+
+async fn shutdown_with_budget(budget: Duration) -> ShutdownOutcome {
+    // Establish the absolute deadline BEFORE waiting for `HELPER` or cancelling in-flight ops.
+    let deadline = Instant::now() + budget;
+    SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+    cancel_active_operations();
     MONITOR.wake();
-    let sample = {
-        let mut slot = HELPER.lock().await;
-        let counts = if let Some(helper) = slot.helper.as_mut() {
-            timeout(Duration::from_millis(500), helper.sample())
-                .await
-                .ok()
-                .and_then(Result::ok)
-        } else {
-            None
-        };
-        let _ = slot.stop_current(budget).await;
-        drop(slot);
-        counts
+
+    let mut slot = match acquire_helper_for_shutdown(&HELPER, deadline, budget).await {
+        Ok(slot) => slot,
+        Err(outcome) => return outcome,
     };
+
+    let sample = if let Some(helper) = slot.helper.as_mut()
+        && helper.is_pipe_healthy()
+        && deadline.saturating_duration_since(Instant::now()) > Duration::from_millis(1500)
+    {
+        let sample_cancel = CancellationToken::new();
+        match helper.sample_within(Duration::from_millis(300), &sample_cancel).await {
+            Ok(counts) => {
+                let (epoch, seq) = slot.next_sample_seq();
+                Some((epoch, seq, counts))
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    let mut outcome = slot.stop_current_until(deadline).await;
+    drop(slot);
+
+    if outcome.is_process_confirmed_exited() && !wait_for_external_helper_exit(deadline).await {
+        outcome = ShutdownOutcome::ProcessStillRunning {
+            pid: None,
+            detail: "An external application proxy helper still holds the session mutex".into(),
+        };
+    }
+
     {
         let mut guard = STATE.lock().await;
         if let Some(state) = guard.as_mut() {
-            if let Some(counts) = sample {
-                state.apply_sample(counts);
+            if let Some((epoch, seq, counts)) = sample {
+                state.apply_sample(epoch, seq, counts);
             }
             state.mark_stopped();
+            if !matches!(outcome, ShutdownOutcome::Stopped) {
+                state.snapshot.error = Some(outcome.describe());
+            }
             osd::publish(&state.stored.settings, &state.snapshot);
         }
         drop(guard);
     }
-    let _ = persist_totals_if_needed(true).await;
+
+    let persist_budget = deadline.saturating_duration_since(Instant::now());
+    if !persist_budget.is_zero() {
+        let _ = timeout(persist_budget, persist_totals_if_needed(true)).await;
+    }
+    outcome
 }
 
-pub(crate) async fn shutdown() {
-    shutdown_with_budget(NORMAL_SHUTDOWN_BUDGET).await;
+pub(crate) async fn shutdown() -> ShutdownOutcome {
+    shutdown_with_budget(NORMAL_SHUTDOWN_BUDGET).await
 }
 
-pub(crate) async fn shutdown_for_session_ending() {
-    shutdown_with_budget(SESSION_ENDING_SHUTDOWN_BUDGET).await;
+pub(crate) async fn shutdown_for_session_ending() -> ShutdownOutcome {
+    shutdown_with_budget(SESSION_ENDING_SHUTDOWN_BUDGET).await
 }
 
-fn spawn_monitor_task() {
-    tauri::async_runtime::spawn(async {
-        struct MonitorRunGuard;
+pub(crate) fn resume_after_cancelled_exit() {
+    SHUTDOWN_REQUESTED.store(false, Ordering::Release);
+    reset_active_operations();
+    start_monitor();
+}
+
+fn spawn_monitor_task(generation: u64) {
+    tauri::async_runtime::spawn(async move {
+        struct MonitorRunGuard {
+            generation: u64,
+        }
         impl Drop for MonitorRunGuard {
             fn drop(&mut self) {
-                if MONITOR.finish_run(Handle::global().is_exiting()) {
-                    spawn_monitor_task();
+                let panicked = std::thread::panicking();
+                if let Some(next_gen) = MONITOR.finish_task(self.generation, panicked, is_shutdown_or_exiting) {
+                    spawn_monitor_task(next_gen);
                 }
             }
         }
 
-        let _guard = MonitorRunGuard;
+        let _guard = MonitorRunGuard { generation };
         loop {
-            if Handle::global().is_exiting() {
-                MONITOR.mark_stopping_for_exit();
+            if MONITOR.should_exit_loop(generation, is_shutdown_or_exiting) {
                 break;
             }
             let interval = {
@@ -905,8 +1483,7 @@ fn spawn_monitor_task() {
                 drop(slot);
                 interval
             };
-            if Handle::global().is_exiting() {
-                MONITOR.mark_stopping_for_exit();
+            if MONITOR.should_exit_loop(generation, is_shutdown_or_exiting) {
                 break;
             }
             tokio::select! {
@@ -918,8 +1495,8 @@ fn spawn_monitor_task() {
 }
 
 pub fn start_monitor() {
-    if MONITOR.request_start(Handle::global().is_exiting()) {
-        spawn_monitor_task();
+    if let Some(generation) = MONITOR.request_start(is_shutdown_or_exiting) {
+        spawn_monitor_task(generation);
     }
 }
 
@@ -930,7 +1507,25 @@ mod tests {
     use model::{Protocol, Rule};
     use std::os::windows::io::IntoRawHandle as _;
     use std::process::Command;
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
     use windows_sys::Win32::Foundation::HANDLE;
+
+    fn sample_rule(id: u32, name: &str) -> Rule {
+        Rule {
+            id,
+            name: name.into(),
+            pattern: format!("{name}.exe"),
+            target_hosts: "*".into(),
+            target_ports: "*".into(),
+            target_domains: "*".into(),
+            protocol: Protocol::Both,
+            icon: None,
+            action: Action::Proxy,
+            enabled: true,
+            overlay: true,
+        }
+    }
 
     #[test]
     fn validate_deduplicates_normalized_executable_patterns_silently() {
@@ -989,37 +1584,318 @@ mod tests {
         assert_eq!(last_id, 2);
     }
 
+    #[tokio::test]
+    async fn background_persist_cannot_overwrite_newer_user_settings_or_clear_dirty() -> Result<()> {
+        let persist_lock = Arc::new(Mutex::new(()));
+        let initial = Controller {
+            stored: Stored {
+                last_id: 1,
+                settings: Settings {
+                    enabled: true,
+                    rules: vec![sample_rule(1, "OldApp")],
+                    ..Settings::default()
+                },
+                totals: BTreeMap::new(),
+            },
+            revision: 1,
+            persisted_revision: 0,
+            ..Controller::default()
+        };
+        let state_lock = Arc::new(Mutex::new(Some(initial)));
+        let disk = Arc::new(parking_lot::Mutex::new(Stored::default()));
+        let bg_writing = Arc::new(Barrier::new(2));
+        let release_bg = Arc::new(Barrier::new(2));
+
+        let bg_task = {
+            let persist_lock = Arc::clone(&persist_lock);
+            let state_lock = Arc::clone(&state_lock);
+            let disk = Arc::clone(&disk);
+            let bg_writing = Arc::clone(&bg_writing);
+            let release_bg = Arc::clone(&release_bg);
+            tokio::spawn(async move {
+                persist_latest_with_writer(&persist_lock, &state_lock, false, move |stored| {
+                    let disk = Arc::clone(&disk);
+                    let bg_writing = Arc::clone(&bg_writing);
+                    let release_bg = Arc::clone(&release_bg);
+                    async move {
+                        // Signal that background flush holds PERSIST with rev=1 snapshot.
+                        bg_writing.wait().await;
+                        // Hold until user has mutated STATE to rev=2 and queued behind PERSIST.
+                        release_bg.wait().await;
+                        *disk.lock() = stored;
+                        Ok(())
+                    }
+                })
+                .await
+            })
+        };
+
+        // Wait until background flush has taken snapshot rev=1.
+        bg_writing.wait().await;
+
+        // User concurrently saves a newer rule (rev=2) while background write is in flight.
+        {
+            let mut guard = state_lock.lock().await;
+            let state = guard.as_mut().expect("state loaded");
+            state.stored.settings.rules.push(sample_rule(2, "NewApp"));
+            state.stored.last_id = 2;
+            state.bump_revision();
+            let rev = state.revision;
+            drop(guard);
+            assert_eq!(rev, 2);
+        }
+
+        // Start user's forced persist (blocks on PERSIST behind background flush).
+        let user_task = {
+            let persist_lock = Arc::clone(&persist_lock);
+            let state_lock = Arc::clone(&state_lock);
+            let disk = Arc::clone(&disk);
+            tokio::spawn(async move {
+                persist_latest_with_writer(&persist_lock, &state_lock, true, move |stored| {
+                    let disk = Arc::clone(&disk);
+                    async move {
+                        *disk.lock() = stored;
+                        Ok(())
+                    }
+                })
+                .await
+            })
+        };
+
+        // Release background write; it writes rev=1, must NOT clear rev=2's dirty flag,
+        // and user_task then writes rev=2 so disk ends with rev=2.
+        release_bg.wait().await;
+        bg_task.await??;
+        user_task.await??;
+
+        let on_disk = disk.lock().clone();
+        assert_eq!(on_disk.settings.rules.len(), 2);
+        assert_eq!(on_disk.settings.rules[1].name, "NewApp");
+
+        let (rev, persisted_rev, dirty) = {
+            let guard = state_lock.lock().await;
+            let state = guard.as_ref().expect("state loaded");
+            let summary = (state.revision, state.persisted_revision, state.is_dirty());
+            drop(guard);
+            summary
+        };
+        assert_eq!(rev, 2);
+        assert_eq!(persisted_rev, 2);
+        assert!(!dirty);
+        Ok(())
+    }
+
     #[test]
-    fn monitor_lifecycle_restarts_after_aborted_exit_and_handles_teardown_race() {
+    fn monitor_lifecycle_covers_all_exit_cancellation_and_panic_races() {
         let lifecycle = MonitorLifecycle::new();
+        let exiting = AtomicBool::new(false);
+        let is_exiting = || exiting.load(Ordering::Acquire);
 
-        // Initial start claims the monitor slot; duplicate start only wakes.
-        assert!(lifecycle.request_start(false));
-        assert!(!lifecycle.request_start(false));
+        // 1. Normal start + duplicate start idempotency.
+        let gen1 = lifecycle.request_start(is_exiting).expect("initial start");
+        assert!(lifecycle.request_start(is_exiting).is_none());
 
-        // While exiting, new starts are ignored.
-        assert!(!lifecycle.request_start(true));
+        // 2. Exit cancelled BEFORE task runs `should_exit_loop`: task must NOT exit.
+        exiting.store(true, Ordering::Release);
+        assert!(lifecycle.request_start(is_exiting).is_none());
+        exiting.store(false, Ordering::Release);
+        assert!(lifecycle.request_start(is_exiting).is_none());
+        assert!(!lifecycle.should_exit_loop(gen1, is_exiting));
 
-        // Monitor sees exiting=true and tears down cleanly.
-        lifecycle.mark_stopping_for_exit();
-        assert!(!lifecycle.finish_run(true));
+        // 3. Exit cancelled AFTER `should_exit_loop` returned true, BEFORE `finish_task` runs.
+        exiting.store(true, Ordering::Release);
+        assert!(lifecycle.should_exit_loop(gen1, is_exiting));
+        exiting.store(false, Ordering::Release);
+        // Recovery arrives before gen1 drops -> sets restart_requested=true.
+        assert!(lifecycle.request_start(is_exiting).is_none());
+        // gen1 drops -> immediately returns Some(gen2) so no recovery is lost!
+        let gen2 = lifecycle
+            .finish_task(gen1, false, is_exiting)
+            .expect("must respawn after aborted exit");
+        assert_ne!(gen1, gen2);
 
-        // Exit is aborted (is_exiting becomes false): monitor can restart cleanly.
-        assert!(lifecycle.request_start(false));
+        // 4. Exit completes normally, then exit is cancelled AFTER `finish_task` already ran.
+        exiting.store(true, Ordering::Release);
+        assert!(lifecycle.should_exit_loop(gen2, is_exiting));
+        assert!(lifecycle.finish_task(gen2, false, is_exiting).is_none());
+        exiting.store(false, Ordering::Release);
+        let gen3 = lifecycle
+            .request_start(is_exiting)
+            .expect("must start fresh after normal teardown");
+        assert_ne!(gen2, gen3);
 
-        // Simulate teardown race: monitor saw exiting=true and cleared `wanted`, then exit
-        // aborted and `request_start(false)` arrived BEFORE `finish_run(false)`.
-        lifecycle.mark_stopping_for_exit();
-        assert!(!lifecycle.request_start(false));
-        assert!(lifecycle.finish_run(false));
+        // 5. Panic teardown must NOT trigger infinite auto-respawn even if restart_requested.
+        assert!(lifecycle.request_start(is_exiting).is_none());
+        assert!(lifecycle.finish_task(gen3, true, is_exiting).is_none());
+        // Subsequent explicit recovery start still works cleanly.
+        assert!(lifecycle.request_start(is_exiting).is_some());
+    }
 
-        // Cleanup to stopped state.
-        lifecycle.mark_stopping_for_exit();
-        assert!(!lifecycle.finish_run(true));
+    #[test]
+    fn monitor_lifecycle_concurrent_finish_and_recovery_never_loses_or_duplicates_monitor() {
+        for _ in 0..200 {
+            let lifecycle = Arc::new(MonitorLifecycle::new());
+            let exiting = Arc::new(AtomicBool::new(false));
+            let gen1 = lifecycle
+                .request_start(|| exiting.load(Ordering::Acquire))
+                .expect("start");
+            exiting.store(true, Ordering::Release);
+            assert!(lifecycle.should_exit_loop(gen1, || exiting.load(Ordering::Acquire)));
+            exiting.store(false, Ordering::Release);
+
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let t1 = {
+                let lifecycle = Arc::clone(&lifecycle);
+                let exiting = Arc::clone(&exiting);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    lifecycle.finish_task(gen1, false, || exiting.load(Ordering::Acquire))
+                })
+            };
+            let t2 = {
+                let lifecycle = Arc::clone(&lifecycle);
+                let exiting = Arc::clone(&exiting);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    lifecycle.request_start(|| exiting.load(Ordering::Acquire))
+                })
+            };
+
+            let spawned_by_finish = t1.join().expect("join finish");
+            let spawned_by_request = t2.join().expect("join request");
+            let spawned_count = usize::from(spawned_by_finish.is_some()) + usize::from(spawned_by_request.is_some());
+            assert_eq!(spawned_count, 1, "exactly one monitor must be spawned");
+        }
+    }
+
+    #[test]
+    fn stats_sampling_rejects_stale_samples_respects_reset_boundary_helper_restart_and_rule_deletion() {
+        let mut ctrl = Controller {
+            stored: Stored {
+                last_id: 2,
+                settings: Settings {
+                    enabled: true,
+                    rules: vec![sample_rule(1, "App1"), sample_rule(2, "App2")],
+                    ..Settings::default()
+                },
+                totals: BTreeMap::new(),
+            },
+            ..Controller::default()
+        };
+
+        // Epoch 1, seq 1: initial traffic.
+        assert!(ctrl.apply_sample(
+            1,
+            1,
+            vec![
+                (
+                    1,
+                    Counters {
+                        sent: 100,
+                        received: 200,
+                        ..Counters::default()
+                    },
+                ),
+                (
+                    2,
+                    Counters {
+                        sent: 50,
+                        received: 75,
+                        ..Counters::default()
+                    },
+                ),
+            ],
+        ));
+        assert_eq!(ctrl.stored.totals[&1].sent, 100);
+        assert_eq!(ctrl.snapshot.rules[&1].upload_total, 100);
+
+        // Reset at epoch 1, seq 2 with cumulative counters (150, 300): pre-reset bytes absorbed.
+        ctrl.reset_totals_at_boundary(Some(SampleBoundary {
+            epoch: 1,
+            seq: 2,
+            counts: vec![(
+                1,
+                Counters {
+                    sent: 150,
+                    received: 300,
+                    ..Counters::default()
+                },
+            )],
+        }));
+        assert!(ctrl.stored.totals.is_empty());
+        assert_eq!(ctrl.snapshot.rules[&1].upload_total, 0);
+        assert_eq!(ctrl.snapshot.rules[&1].session_upload, 0);
+
+        // Stale sample (epoch 1, seq 1) arriving late must be ignored without rewinding baseline.
+        assert!(!ctrl.apply_sample(
+            1,
+            1,
+            vec![(
+                1,
+                Counters {
+                    sent: 100,
+                    received: 200,
+                    ..Counters::default()
+                },
+            )],
+        ));
+
+        // Next sample (epoch 1, seq 3) with 180 sent -> only +30 post-reset bytes counted!
+        assert!(ctrl.apply_sample(
+            1,
+            3,
+            vec![(
+                1,
+                Counters {
+                    sent: 180,
+                    received: 340,
+                    ..Counters::default()
+                },
+            )],
+        ));
+        assert_eq!(ctrl.stored.totals[&1].sent, 30);
+        assert_eq!(ctrl.stored.totals[&1].received, 40);
+
+        // Delete rule 2; a sample containing rule 2 must NOT recreate totals or stats for rule 2.
+        ctrl.stored.settings.rules.retain(|r| r.id != 2);
+        ctrl.stored.totals.remove(&2);
+        ctrl.snapshot.rules.remove(&2);
+        assert!(ctrl.apply_sample(
+            1,
+            4,
+            vec![(
+                2,
+                Counters {
+                    sent: 999,
+                    received: 999,
+                    ..Counters::default()
+                },
+            )],
+        ));
+        assert!(!ctrl.stored.totals.contains_key(&2));
+        assert!(!ctrl.snapshot.rules.contains_key(&2));
+
+        // Helper restarts (epoch 2, seq 1) with DLL counters reset to 25/35 -> accumulated cleanly.
+        assert!(ctrl.apply_sample(
+            2,
+            1,
+            vec![(
+                1,
+                Counters {
+                    sent: 25,
+                    received: 35,
+                    ..Counters::default()
+                },
+            )],
+        ));
+        assert_eq!(ctrl.stored.totals[&1].sent, 55);
+        assert_eq!(ctrl.stored.totals[&1].received, 75);
     }
 
     #[tokio::test]
-    async fn helper_slot_blocks_restart_until_previous_process_exits() -> Result<()> {
+    async fn helper_slot_blocks_restart_until_previous_process_exits_and_reports_still_running() -> Result<()> {
         let child = Command::new("ping.exe")
             .args(["-n", "30", "127.0.0.1"])
             .stdin(std::process::Stdio::null())
@@ -1038,8 +1914,18 @@ mod tests {
         assert!(blocked.is_err(), "must not clear pending_exit while process is alive");
         assert!(slot.pending_exit.is_some());
 
+        let stop_outcome = slot
+            .stop_current_until(Instant::now() + Duration::from_millis(50))
+            .await;
+        assert!(!stop_outcome.is_process_confirmed_exited());
+        assert!(matches!(
+            stop_outcome,
+            ShutdownOutcome::ProcessStillRunning { pid: Some(p), .. } if p == pid
+        ));
+
         process.terminate_fallback()?;
-        slot.reclaim_pending_exit(Duration::from_secs(2)).await?;
+        let stop_outcome = slot.stop_current_until(Instant::now() + Duration::from_secs(2)).await;
+        assert!(stop_outcome.is_process_confirmed_exited());
         assert!(slot.pending_exit.is_none());
         Ok(())
     }
@@ -1047,7 +1933,215 @@ mod tests {
     #[tokio::test]
     async fn helper_slot_repeated_stop_is_idempotent() {
         let mut slot = HelperSlot::new();
-        assert!(slot.stop_current(Duration::from_millis(100)).await.is_none());
-        assert!(slot.stop_current(Duration::from_millis(100)).await.is_none());
+        assert!(
+            slot.stop_current_until(Instant::now() + Duration::from_millis(100))
+                .await
+                .is_process_confirmed_exited()
+        );
+        assert!(
+            slot.stop_current_until(Instant::now() + Duration::from_millis(100))
+                .await
+                .is_process_confirmed_exited()
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_deadline_covers_helper_lock_contention_and_times_out_promptly() {
+        let helper_lock = Arc::new(Mutex::new(HelperSlot::new()));
+        let held_guard = helper_lock.lock().await;
+
+        let budget = Duration::from_millis(80);
+        let started = Instant::now();
+        let outcome = acquire_helper_for_shutdown(&helper_lock, started + budget, budget)
+            .await
+            .err()
+            .expect("held lock must time out within shutdown budget");
+        let elapsed = started.elapsed();
+
+        assert!(matches!(outcome, ShutdownOutcome::LockTimedOut { .. }));
+        assert!(!outcome.is_process_confirmed_exited());
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "lock timeout exceeded expected budget bound: {elapsed:?}"
+        );
+        drop(held_guard);
+    }
+
+    #[tokio::test]
+    async fn failed_disk_write_leaves_in_memory_state_and_revision_untouched() -> Result<()> {
+        let persist_lock = Mutex::new(());
+        let initial = Controller {
+            stored: Stored {
+                last_id: 1,
+                settings: Settings {
+                    enabled: true,
+                    rules: vec![sample_rule(1, "KeepMe")],
+                    ..Settings::default()
+                },
+                totals: BTreeMap::from([(1, model::Totals { sent: 42, received: 84 })]),
+            },
+            revision: 3,
+            persisted_revision: 3,
+            ..Controller::default()
+        };
+        let state_lock = Mutex::new(Some(initial));
+
+        let err = commit_state_change_with_writer(
+            &persist_lock,
+            &state_lock,
+            |state| {
+                let mut next = state.stored.clone();
+                next.settings.rules.clear();
+                Ok(next)
+            },
+            |_| async { Err(anyhow::anyhow!("simulated disk full")) },
+        )
+        .await
+        .expect_err("disk error must propagate");
+        assert!(err.to_string().contains("simulated disk full"));
+
+        let (rule_names, total_sent, rev, persisted_rev, dirty) = {
+            let guard = state_lock.lock().await;
+            let state = guard.as_ref().expect("state loaded");
+            let names: Vec<String> = state.stored.settings.rules.iter().map(|r| r.name.clone()).collect();
+            let summary = (
+                names,
+                state.stored.totals[&1].sent,
+                state.revision,
+                state.persisted_revision,
+                state.is_dirty(),
+            );
+            drop(guard);
+            summary
+        };
+        assert_eq!(rule_names, vec!["KeepMe".to_owned()]);
+        assert_eq!(total_sent, 42);
+        assert_eq!(rev, 3);
+        assert_eq!(persisted_rev, 3);
+        assert!(!dirty);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_sample_and_reset_totals_preserves_exact_boundary() -> Result<()> {
+        let helper_lock = Arc::new(Mutex::new(HelperSlot {
+            helper_epoch: 1,
+            sample_seq: 0,
+            ..HelperSlot::new()
+        }));
+        let state_lock = Arc::new(Mutex::new(Some(Controller {
+            stored: Stored {
+                last_id: 1,
+                settings: Settings {
+                    enabled: true,
+                    rules: vec![sample_rule(1, "App1")],
+                    ..Settings::default()
+                },
+                totals: BTreeMap::new(),
+            },
+            ..Controller::default()
+        })));
+        let sample_taken = Arc::new(Barrier::new(2));
+        let reset_queued = Arc::new(Barrier::new(2));
+
+        // Task 1: simulates a monitor tick holding HELPER while taking seq=1 (100/200),
+        // then releasing HELPER before applying to STATE — while Task 2 runs reset_totals.
+        let tick_task = {
+            let helper_lock = Arc::clone(&helper_lock);
+            let state_lock = Arc::clone(&state_lock);
+            let sample_taken = Arc::clone(&sample_taken);
+            let reset_queued = Arc::clone(&reset_queued);
+            tokio::spawn(async move {
+                let (epoch, seq) = {
+                    let mut slot = helper_lock.lock().await;
+                    let pair = slot.next_sample_seq();
+                    drop(slot);
+                    pair
+                };
+                sample_taken.wait().await;
+                // Wait until reset_totals has already applied seq=2 (150/250) to STATE.
+                reset_queued.wait().await;
+                let applied = {
+                    let mut guard = state_lock.lock().await;
+                    let state = guard.as_mut().expect("state");
+                    let applied = state.apply_sample(
+                        epoch,
+                        seq,
+                        vec![(
+                            1,
+                            Counters {
+                                sent: 100,
+                                received: 200,
+                                ..Counters::default()
+                            },
+                        )],
+                    );
+                    drop(guard);
+                    applied
+                };
+                assert!(!applied, "stale pre-reset sample must be rejected after reset");
+            })
+        };
+
+        sample_taken.wait().await;
+        // Task 2: reset_totals holds HELPER, acquires seq=2 (150/250), resets STATE at boundary.
+        {
+            let mut slot = helper_lock.lock().await;
+            let (epoch, seq) = slot.next_sample_seq();
+            let mut guard = state_lock.lock().await;
+            let state = guard.as_mut().expect("state");
+            state.reset_totals_at_boundary(Some(SampleBoundary {
+                epoch,
+                seq,
+                counts: vec![(
+                    1,
+                    Counters {
+                        sent: 150,
+                        received: 250,
+                        ..Counters::default()
+                    },
+                )],
+            }));
+            drop(guard);
+            drop(slot);
+        }
+        reset_queued.wait().await;
+        tick_task.await?;
+
+        // Post-reset sample seq=3 (190/280) must count ONLY +40/+30, never re-adding pre-reset bytes.
+        let mut slot = helper_lock.lock().await;
+        let (epoch, seq) = slot.next_sample_seq();
+        drop(slot);
+        let (applied, totals_sent, totals_received, session_up, session_down) = {
+            let mut guard = state_lock.lock().await;
+            let state = guard.as_mut().expect("state");
+            let applied = state.apply_sample(
+                epoch,
+                seq,
+                vec![(
+                    1,
+                    Counters {
+                        sent: 190,
+                        received: 280,
+                        ..Counters::default()
+                    },
+                )],
+            );
+            let summary = (
+                applied,
+                state.stored.totals[&1].sent,
+                state.stored.totals[&1].received,
+                state.snapshot.rules[&1].session_upload,
+                state.snapshot.rules[&1].session_download,
+            );
+            drop(guard);
+            summary
+        };
+        assert!(applied);
+        assert_eq!(totals_sent, 40);
+        assert_eq!(totals_received, 30);
+        assert_eq!(session_up, 40);
+        assert_eq!(session_down, 30);
+        Ok(())
     }
 }

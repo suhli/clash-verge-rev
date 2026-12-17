@@ -425,7 +425,8 @@ pub fn run() -> std::process::ExitCode {
             } else if code.is_none() {
                 api.prevent_exit();
                 if !handle::Handle::global().is_exiting() {
-                    AsyncHandler::block_on(async {
+                    handle::Handle::global().set_is_exiting();
+                    AsyncHandler::spawn(|| async {
                         feat::quit().await;
                     });
                 }
