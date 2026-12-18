@@ -149,6 +149,7 @@ jobs:
       - name: Build Windows x64 NSIS setup
         env:
           NODE_OPTIONS: '--max_old_space_size=4096'
+          PROXYBRIDGE_BUNDLED: '1'
           VITE_PROXYBRIDGE_BUNDLED: '1'
         run: |
           New-Item -ItemType Directory -Force -Path target | Out-Null

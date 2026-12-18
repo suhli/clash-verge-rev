@@ -85,14 +85,32 @@ Var ExistingVersionKind
 Var Webview2DownloadResult
 Var Webview2InstallExitCode
 
+!ifdef _PB_WIN_DIR
+  !undef _PB_WIN_DIR
+!endif
 {{#if installer_hooks}}
-!searchparse /noerrors "{{installer_hooks}}" "" _PB_HOOKS_DIR "\core-hashes.nsh"
-!ifdef _PB_HOOKS_DIR
-  !if "${_PB_HOOKS_DIR}" != ""
-    !include "${_PB_HOOKS_DIR}\proxybridge-hooks.nsh"
+!searchparse /noerrors "{{installer_hooks}}" "" _PB_WIN_DIR "\core-hashes.nsh"
+{{/if}}
+!ifndef _PB_WIN_DIR
+  !searchparse /noerrors "${INSTALLERICON}" "" _PB_TAURI_DIR "\icons\icon.ico"
+  !ifdef _PB_TAURI_DIR
+    !if "${_PB_TAURI_DIR}" != ""
+      !define _PB_WIN_DIR "${_PB_TAURI_DIR}\packages\windows"
+    !endif
   !endif
 !endif
-{{/if}}
+!ifndef _PB_WIN_DIR
+  !error "Could not resolve src-tauri\packages\windows directory for proxybridge-build-flags.nsh"
+!endif
+!include "${_PB_WIN_DIR}\proxybridge-build-flags.nsh"
+!ifndef PROXYBRIDGE_BUNDLED
+  !error "PROXYBRIDGE_BUNDLED must be explicitly defined (0 or 1)"
+!endif
+!if "${PROXYBRIDGE_BUNDLED}" == "1"
+  !include "${_PB_WIN_DIR}\proxybridge-hooks.nsh"
+!else if "${PROXYBRIDGE_BUNDLED}" != "0"
+  !error "PROXYBRIDGE_BUNDLED must be 0 or 1, got '${PROXYBRIDGE_BUNDLED}'"
+!endif
 
 Name "${PRODUCTNAME}"
 BrandingText "${COPYRIGHT}"
@@ -352,8 +370,8 @@ Function PageLeaveReinstall
     ${If} $R0 = 1
       StrCpy $KeepAutoLaunch 1
     ${EndIf}
-    !ifmacrodef ProxyBridgePreCleanupIfPresent
-      !insertmacro ProxyBridgePreCleanupIfPresent
+    !if "${PROXYBRIDGE_BUNDLED}" == "1"
+      !insertmacro ProxyBridgePreCleanup
     !endif
     !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 
@@ -368,7 +386,13 @@ Function PageLeaveReinstall
       ReadRegStr $R1 SHCTX "${UNINSTKEY}" "UninstallString"
       ${IfThen} $UpdateMode = 1 ${|} StrCpy $R1 "$R1 /UPDATE" ${|} ; append /UPDATE
       ${IfThen} $KeepAutoLaunch = 1 ${|} StrCpy $R1 "$R1 /KEEPAUTOLAUNCH" ${|}
-      ${IfThen} $R0 <> 0 ${|} StrCpy $R1 "$R1 /KEEPPROXYBRIDGE" ${|}
+      !if "${PROXYBRIDGE_BUNDLED}" == "1"
+        ${If} $R0 <> 0
+        ${OrIf} $PassiveMode = 1
+        ${OrIf} $UpdateMode = 1
+          StrCpy $R1 "$R1 /KEEPPROXYBRIDGE"
+        ${EndIf}
+      !endif
       ${IfThen} $PassiveMode = 1 ${|} StrCpy $R1 "$R1 /P" ${|} ; append /P
       StrCpy $R1 "$R1 _?=$4" ; append uninstall directory
       ExecWait '$R1' $0
@@ -380,6 +404,9 @@ Function PageLeaveReinstall
 
     ${If} $0 <> 0
     ${OrIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+      !if "${PROXYBRIDGE_BUNDLED}" == "1"
+        !insertmacro ProxyBridgeReleaseLock
+      !endif
       ; User cancelled wix uninstaller? return to select un/reinstall page
       ${If} $WixMode = 1
       ${AndIf} $0 = 1602
@@ -391,15 +418,23 @@ Function PageLeaveReinstall
         Abort
       ${EndIf}
 
-      ; Other erros? show generic error message and return to select un/reinstall page
-      MessageBox MB_ICONEXCLAMATION "$(unableToUninstall)"
+      ; Other errors? show generic error message (GUI only) and abort with error level
+      ${IfNot} ${Silent}
+      ${AndIf} $PassiveMode <> 1
+        MessageBox MB_ICONEXCLAMATION "$(unableToUninstall)"
+      ${EndIf}
+      ${If} $0 = 0
+        SetErrorLevel 1
+      ${Else}
+        SetErrorLevel $0
+      ${EndIf}
       Abort
     ${EndIf}
     Return
 
   reinst_done:
-    !ifmacrodef ProxyBridgePreCleanupIfPresent
-      !insertmacro ProxyBridgePreCleanupIfPresent
+    !if "${PROXYBRIDGE_BUNDLED}" == "1"
+      !insertmacro ProxyBridgePreCleanup
     !endif
     !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 FunctionEnd
@@ -434,18 +469,13 @@ Var AppStartMenuFolder
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_FUNCTION RunMainBinary
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
-!ifmacrodef ProxyBridgeFinishPageHelper
-  !define MUI_PAGE_CUSTOMFUNCTION_SHOW FinishPageShow
-!endif
 !insertmacro MUI_PAGE_FINISH
-!ifmacrodef ProxyBridgeFinishPageHelper
-  !insertmacro ProxyBridgeFinishPageHelper
+!if "${PROXYBRIDGE_BUNDLED}" == "1"
+  !insertmacro ProxyBridgeLifecycleCallbacks
 !endif
 
 Function RunMainBinary
-  ${If} $ProxyBridgeRebootRequired <> 1
-    nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""
-  ${EndIf}
+  nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""
 FunctionEnd
 
 ; Uninstaller Pages
@@ -1031,14 +1061,23 @@ Section Install
 
   nsExec::Exec 'netsh int tcp res'
 
-  ; Always run pre-cleanup in Section Install (even if $INSTDIR files were already uninstalled)
-  ; so leftover clash_verge_service or owned/orphaned WinDivert services are stopped before copying.
-  !insertmacro StopVergeServiceIfRunning
-  !ifmacrodef ProxyBridgePreCleanupAlways
-    !insertmacro ProxyBridgePreCleanupAlways
+  ; Always run strict pre-cleanup before modifying any target files (even if $INSTDIR is empty).
+  !if "${PROXYBRIDGE_BUNDLED}" == "1"
+    !insertmacro ProxyBridgePreCleanup
+    !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+    !insertmacro CheckAllVergeProcesses
+
+    ; Stage ProxyBridge/WinDivert resources and synchronize clash-verge.exe + resources\proxybridge\*
+    ; BEFORE touching any other target files, legacy cleanup, or registry entries.
+    {{#each resources}}
+      !insertmacro StageProxyBridgeResourceFile "{{this.[1]}}" "{{no-escape @key}}"
+    {{/each}}
+    !insertmacro ProxyBridgeSyncFiles
+  !else
+    !insertmacro StopVergeServiceIfRunning
+    !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+    !insertmacro CheckAllVergeProcesses
   !endif
-  !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
-  !insertmacro CheckAllVergeProcesses
 
   ; Ensure startup folders exist
   CreateDirectory "C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup"
@@ -1081,22 +1120,29 @@ Section Install
 
   !insertmacro SetContext
 
-  ; Copy resources (ProxyBridge/WinDivert files are staged for SHA-256 verified atomic sync)
+  ; Copy resources
   {{#each resources_dirs}}
     CreateDirectory "$INSTDIR\\{{this}}"
   {{/each}}
-  {{#each resources}}
-    !ifmacrodef InstallResourceFile
-      !insertmacro InstallResourceFile "{{this.[1]}}" "{{no-escape @key}}"
-    !else
-      File /a "/oname={{this.[1]}}" "{{no-escape @key}}"
-    !endif
-  {{/each}}
-
-  ; Copy main executable (and synchronize staged ProxyBridge/WinDivert files when bundled)
-  !ifdef PROXYBRIDGE_BUNDLED_INSTALL
-    !insertmacro ProxyBridgeSyncFiles
+  !if "${PROXYBRIDGE_BUNDLED}" == "1"
+    {{#each resources}}
+      !insertmacro InstallNonProxyBridgeResourceFile "{{this.[1]}}" "{{no-escape @key}}"
+    {{/each}}
   !else
+    {{#each resources}}
+      !ifdef _PB_UNEXPECTED_LEAF
+        !undef _PB_UNEXPECTED_LEAF
+      !endif
+      !searchparse /noerrors "{{this.[1]}}" "resources\proxybridge\" _PB_UNEXPECTED_LEAF
+      !ifdef _PB_UNEXPECTED_LEAF
+        !if "${_PB_UNEXPECTED_LEAF}" != ""
+          !error "Non-bundled NSIS installer (PROXYBRIDGE_BUNDLED=0) must not bundle {{this.[1]}}"
+        !endif
+      !endif
+      File /a "/oname={{this.[1]}}" "{{no-escape @key}}"
+    {{/each}}
+
+    ; Copy main executable (bundled builds already synced and verified it in ProxyBridgeSyncFiles)
     File "${MAINBINARYSRCPATH}"
   !endif
 
@@ -1202,7 +1248,7 @@ Section Install
   !ifmacrodef NSIS_HOOK_POSTINSTALL
     !insertmacro NSIS_HOOK_POSTINSTALL
   !endif
-  !ifmacrodef ProxyBridgeReleaseLock
+  !if "${PROXYBRIDGE_BUNDLED}" == "1"
     !insertmacro ProxyBridgeReleaseLock
   !endif
 
@@ -1215,14 +1261,12 @@ SectionEnd
 Function .onInstSuccess
   ; Check for `/R` flag only in silent and passive installers because
   ; GUI installer has a toggle for the user to (re)start the app
-  ${If} $ProxyBridgeRebootRequired <> 1
-    ${If} $PassiveMode = 1
-    ${OrIf} ${Silent}
-      ${GetOptions} $CMDLINE "/R" $R0
-      ${IfNot} ${Errors}
-        ${GetOptions} $CMDLINE "/ARGS" $R0
-        nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "$R0"
-      ${EndIf}
+  ${If} $PassiveMode = 1
+  ${OrIf} ${Silent}
+    ${GetOptions} $CMDLINE "/R" $R0
+    ${IfNot} ${Errors}
+      ${GetOptions} $CMDLINE "/ARGS" $R0
+      nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "$R0"
     ${EndIf}
   ${EndIf}
 FunctionEnd
@@ -1251,10 +1295,12 @@ Function un.onInit
     StrCpy $KeepAutoLaunch 1
   ${EndIf}
 
-  ${GetOptions} $CMDLINE "/KEEPPROXYBRIDGE" $KeepProxyBridge
-  ${IfNot} ${Errors}
-    StrCpy $KeepProxyBridge 1
-  ${EndIf}
+  !if "${PROXYBRIDGE_BUNDLED}" == "1"
+    ${GetOptions} $CMDLINE "/KEEPPROXYBRIDGE" $KeepProxyBridge
+    ${IfNot} ${Errors}
+      StrCpy $KeepProxyBridge 1
+    ${EndIf}
+  !endif
 FunctionEnd
 
 Section Uninstall
@@ -1263,7 +1309,7 @@ Section Uninstall
     !insertmacro NSIS_HOOK_PREUNINSTALL
   !endif
 
-  !ifmacrodef ProxyBridgeUninstallCleanup
+  !if "${PROXYBRIDGE_BUNDLED}" == "1"
     !insertmacro ProxyBridgeUninstallCleanup
   !endif
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
@@ -1308,13 +1354,15 @@ Section Uninstall
   Delete "$INSTDIR\${MAINBINARYNAME}.exe"
 
   ; Delete resources
-  {{#each resources}}
-    !ifmacrodef UninstallResourceFile
+  !if "${PROXYBRIDGE_BUNDLED}" == "1"
+    {{#each resources}}
       !insertmacro UninstallResourceFile "{{this.[1]}}"
-    !else
+    {{/each}}
+  !else
+    {{#each resources}}
       Delete "$INSTDIR\\{{this.[1]}}"
-    !endif
-  {{/each}}
+    {{/each}}
+  !endif
 
   ; Delete external binaries
   {{#each binaries}}
@@ -1344,9 +1392,15 @@ Section Uninstall
   ; Delete uninstaller
   Delete "$INSTDIR\uninstall.exe"
 
-  {{#each resources_ancestors}}
-  RMDir /REBOOTOK "$INSTDIR\\{{this}}"
-  {{/each}}
+  !if "${PROXYBRIDGE_BUNDLED}" == "1"
+    {{#each resources_ancestors}}
+    RMDir "$INSTDIR\\{{this}}"
+    {{/each}}
+  !else
+    {{#each resources_ancestors}}
+    RMDir /REBOOTOK "$INSTDIR\\{{this}}"
+    {{/each}}
+  !endif
   RMDir "$INSTDIR"
 
   ; Remove shortcuts if not updating
